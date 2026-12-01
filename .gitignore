@@ -1,0 +1,22 @@
+# Secrets: this repository is public. Keys live in .env only.
+.env
+.env.*
+!.env.example
+
+# Local state: market data cache, experiment database, kill switch
+var/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Editors and tooling
+.DS_Store
+.claude/
+.idea/
+.vscode/
