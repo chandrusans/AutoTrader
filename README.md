@@ -304,6 +304,43 @@ roles, copy `.env.example` to `.env` and set `ANTHROPIC_API_KEY`.
 
 To try everything offline with generated data, add `--provider synthetic` to the commands.
 
+## The dashboard
+
+```bash
+.venv/bin/autotrader ui
+```
+
+That opens a page in your browser, served from your own computer, that shows what the command line shows and
+has buttons for the same actions.
+
+| Section | What you see | What you can do |
+| --- | --- | --- |
+| Overview | What is paper trading now, what needs you, data held, what is set up | Update market data |
+| ETF paper trading | Each deployment's value, holdings, next targets, simulated trades and health; every strategy tested | Step, check health, approve, start, resume and stop; run research |
+| Currency strategies | Every rule strategy and its result, deployments, alerts | Build a strategy from an idea, backtest, improve, study, run stages 01 to 04, start, pause and stop |
+| Practice account | Your OANDA practice account: value, quotes, positions | Place a market order by hand, close a position |
+| Reports | Every report the system has written | Read them |
+| Activity | Actions started from the page | Read each one's output |
+
+The switch at the top right is the kill switch. Setting it to Blocked takes one click; allowing orders again
+asks first.
+
+Every button runs the same `autotrader` command you could type, and shows its output. Decisions that record a
+person's sign-off (approving, resuming, starting a deployment) ask for your name each time. Actions that use
+Claude say so and ask before spending API credits.
+
+**Placing orders.** The Practice account section sends real orders to your OANDA practice account, which holds
+virtual money. An order needs a stop distance, is shown back to you before it is sent, and is refused if the kill
+switch is on, if it is worth more than the account's value, or if an automated deployment is already trading
+that pair. Orders placed by hand are logged in `var/manual-orders.jsonl`. There is no control for real money:
+no live broker is installed, and the page has no way to reach one.
+
+**Who can reach it.** The dashboard listens on `127.0.0.1` only, so other devices on your network cannot open
+it. Each time it starts it creates a random token, hands it to the page, and refuses any request without it or
+any request that arrives under another site's name. That stops another website open in your browser from
+reading your data or pressing the buttons. It has no login, so anyone using your computer under your account
+can use it: stop it with Ctrl+C when you are done.
+
 ## The loop, command by command
 
 | Step | Command |
@@ -369,6 +406,8 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
   positions at the next open; a named person has to resume it.
 - **Pre-trade checks** refuse orders that are too large, short, or over the exposure limit.
 - **Kill switch**: `autotrader kill-switch on` blocks every paper order until it is turned off.
+- **The dashboard** can only run a fixed list of actions, answers on this computer only, and has no control for
+  real money.
 - **Monitoring** pauses a paper strategy whose results fall well outside what its backtest implies.
 
 ## Known limits
@@ -445,6 +484,7 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
 | `orchestrator.py` | The propose-and-test loop inside each run |
 | `registry.py` | SQLite memory: experiments, approvals, paper ledger, monitoring |
 | `paper.py`, `monitor.py` | Controlled deployment and performance monitoring |
+| `webapp.py`, `dashboard.html` | The local dashboard: the page, the fixed list of actions, hand orders on the practice account |
 | `cli.py` | The `autotrader` command |
 
 Local state (data cache, database, reports, kill switch) lives in `var/`, which is not committed.

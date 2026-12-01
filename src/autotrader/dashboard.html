@@ -1,0 +1,573 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoTrader desk</title>
+<style>
+:root {
+  --mist: #E7ECF1; --panel: #FFFFFF; --ink: #14213D; --muted: #56657C; --line: #C9D3DE; --soft: #F3F6F9;
+  --safe: #0C7A63; --safe-bg: #DDF1EB; --warn: #9A5B06; --warn-bg: #FBEBCF; --stop: #B3261E; --stop-bg: #F8DEDB; --act: #1D4C9A;
+  --sans: "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif; --mono: ui-monospace, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html { font-size: 15px; }
+body { margin: 0; background: var(--mist); color: var(--ink); font-family: var(--sans); line-height: 1.45; font-variant-numeric: tabular-nums; }
+h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+h1 { font-size: 1.15rem; } h2 { font-size: 1.35rem; margin-bottom: 4px; } h3 { font-size: 1rem; margin: 22px 0 8px; }
+p { margin: 0 0 10px; max-width: 72ch; }
+.muted { color: var(--muted); } .small { font-size: 0.87rem; }
+
+/* the rail: what state the desk is in, and the one switch that stops it */
+.rail { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 18px; flex-wrap: wrap; padding: 10px 20px;
+  background: var(--ink); color: #fff; }
+.rail .note { color: #C4CEDD; font-size: 0.87rem; flex: 1 1 260px; }
+.switch { display: inline-flex; border-radius: 999px; padding: 3px; background: #2A3858; }
+.switch button { border: 0; border-radius: 999px; padding: 8px 16px; font: inherit; font-weight: 600; color: #B9C4D6; background: transparent; cursor: pointer; }
+.switch button[aria-pressed="true"].allow { background: var(--safe); color: #fff; }
+.switch button[aria-pressed="true"].block { background: var(--stop); color: #fff; }
+.switch-label { font-size: 0.87rem; color: #C4CEDD; margin-right: 8px; }
+
+.shell { display: grid; grid-template-columns: 210px minmax(0, 1fr); min-height: calc(100vh - 54px); }
+nav { padding: 18px 10px; border-right: 1px solid var(--line); background: #DDE4EB; }
+nav button { display: flex; justify-content: space-between; width: 100%; text-align: left; border: 0; background: transparent; font: inherit; color: var(--ink);
+  padding: 9px 12px; border-radius: 6px; cursor: pointer; }
+nav button[aria-current="page"] { background: var(--panel); font-weight: 600; box-shadow: inset 3px 0 0 var(--act); }
+nav .count { color: var(--muted); font-size: 0.85rem; }
+main { padding: 24px 28px 140px; max-width: 1180px; min-width: 0; }
+section[hidden] { display: none; }
+
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 16px 18px; margin: 12px 0; }
+.panel > h3:first-child { margin-top: 0; }
+.stats { display: flex; flex-wrap: wrap; gap: 6px 34px; margin: 8px 0 4px; }
+.stat b { display: block; font-size: 1.3rem; font-weight: 600; } .stat span { color: var(--muted); font-size: 0.87rem; }
+.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.head { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; justify-content: space-between; }
+
+table { width: 100%; border-collapse: collapse; font-size: 0.93rem; }
+th { text-align: left; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line); padding: 6px 10px 6px 0; white-space: nowrap; }
+td { border-bottom: 1px solid #E4EAF0; padding: 7px 10px 7px 0; vertical-align: top; }
+td.n, th.n { text-align: right; } tr:last-child td { border-bottom: 0; }
+#etf-board td:nth-child(2), #fx-board td:nth-child(2) { min-width: 190px; }
+.scroll { overflow-x: auto; } .tall { max-height: 460px; overflow-y: auto; }
+.pos { color: var(--safe); } .neg { color: var(--stop); }
+
+.chip { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 0.82rem; font-weight: 600; background: var(--soft); color: var(--muted); white-space: nowrap; }
+.chip.good { background: var(--safe-bg); color: var(--safe); } .chip.warn { background: var(--warn-bg); color: var(--warn); } .chip.bad { background: var(--stop-bg); color: var(--stop); }
+
+button.btn, .btn { font: inherit; font-weight: 600; border-radius: 6px; padding: 7px 13px; cursor: pointer; border: 1px solid var(--act); background: var(--act); color: #fff; }
+.btn.quiet { background: var(--panel); color: var(--act); border-color: var(--line); }
+.btn.danger { background: var(--stop); border-color: var(--stop); } .btn.buy { background: var(--safe); border-color: var(--safe); }
+.btn.tiny { padding: 3px 9px; font-size: 0.85rem; } .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+label { display: grid; gap: 3px; font-size: 0.87rem; color: var(--muted); }
+input, select, textarea { font: inherit; color: var(--ink); background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; }
+textarea { width: 100%; min-height: 64px; resize: vertical; }
+:focus-visible { outline: 3px solid #7FA6E8; outline-offset: 2px; }
+.banner { border-left: 4px solid var(--warn); background: var(--warn-bg); padding: 9px 13px; border-radius: 0 6px 6px 0; margin: 10px 0; }
+.banner.bad { border-color: var(--stop); background: var(--stop-bg); } .banner.info { border-color: var(--act); background: #E2EAF7; }
+ul.plain { margin: 0; padding-left: 18px; } ul.plain li { margin: 3px 0; }
+pre { font-family: var(--mono); font-size: 0.82rem; white-space: pre-wrap; word-break: break-word; margin: 0; }
+svg.curve { width: 100%; height: 170px; display: block; }
+
+#drawer { position: fixed; left: 210px; right: 0; bottom: 0; z-index: 6; background: #0F1A30; color: #E6ECF5; border-top: 3px solid var(--act); max-height: 46vh; display: flex; flex-direction: column; }
+#drawer[hidden] { display: none; }
+#drawer header { display: flex; gap: 12px; align-items: center; padding: 8px 16px; }
+#drawer header b { flex: 1; } #drawer pre { padding: 0 16px 14px; overflow: auto; color: #D5DEEC; }
+#drawer button { background: transparent; color: #C4CEDD; border: 1px solid #40506F; border-radius: 6px; padding: 3px 10px; font: inherit; cursor: pointer; }
+dialog { border: 1px solid var(--line); border-radius: 8px; padding: 20px 22px; width: min(520px, 92vw); color: var(--ink); font-family: var(--sans); }
+dialog::backdrop { background: rgba(20, 33, 61, 0.5); }
+dialog h3 { margin: 0 0 8px; } dialog .row { justify-content: flex-end; margin-top: 16px; } dialog label { margin-top: 10px; } dialog input { width: 100%; }
+#toast { position: fixed; top: 64px; right: 20px; z-index: 9; background: var(--ink); color: #fff; padding: 10px 14px; border-radius: 6px; max-width: 420px; }
+#toast[hidden] { display: none; } #toast.bad { background: var(--stop); }
+
+@media (max-width: 760px) {
+  .shell { grid-template-columns: minmax(0, 1fr); } nav { display: flex; overflow-x: auto; padding: 8px; border-right: 0; border-bottom: 1px solid var(--line); }
+  nav button { width: auto; white-space: nowrap; gap: 6px; } main { padding: 16px 16px 140px; } #drawer { left: 0; }
+}
+@media (prefers-reduced-motion: no-preference) { .switch button { transition: background-color 0.15s; } }
+</style>
+</head>
+<body>
+<header class="rail">
+  <h1>AutoTrader desk</h1>
+  <div class="note" id="rail-note">Virtual money only. Real-money trading is not installed.</div>
+  <div><span class="switch-label" id="switch-label">Orders</span>
+    <span class="switch" role="group" aria-labelledby="switch-label">
+      <button type="button" class="allow" id="ks-allow" aria-pressed="false">Allowed</button>
+      <button type="button" class="block" id="ks-block" aria-pressed="false">Blocked</button>
+    </span></div>
+</header>
+
+<div class="shell">
+<nav aria-label="Sections" id="nav"></nav>
+<main>
+
+<section id="tab-overview">
+  <h2>Overview</h2>
+  <p class="muted" id="overview-sub"></p>
+  <div id="needs"></div>
+  <div class="panel"><h3>Running now</h3><div class="scroll" id="running"></div></div>
+  <div class="panel"><h3>Set up on this computer</h3><div id="setup"></div></div>
+  <div class="panel"><div class="head"><h3>Market data held</h3><button class="btn quiet tiny" id="data-update" type="button">Update data</button></div><div class="scroll" id="data"></div></div>
+</section>
+
+<section id="tab-etf" hidden>
+  <h2>ETF paper trading</h2>
+  <p class="muted">Long-only portfolios of 22 liquid ETFs on daily prices. Trades are simulated: decided at one day's close, filled at the next day's open.</p>
+  <div id="etf-deployments"></div>
+  <div class="panel">
+    <div class="head"><h3>Strategies tested</h3>
+      <label>Show <select id="etf-filter"><option value="passed">Passed every test</option><option value="all">Everything tested</option></select></label></div>
+    <div class="scroll tall" id="etf-board"></div>
+  </div>
+  <div class="panel"><h3>Look for new strategies</h3>
+    <p class="small muted">The built-in proposer is free. Claude proposes more varied ideas and costs API credits on each run.</p>
+    <div class="row">
+      <label>Rounds <input id="etf-rounds" type="number" min="1" max="5" value="2" style="width:80px"></label>
+      <label>Who proposes <select id="etf-proposer"><option value="baseline">Built-in (free)</option><option value="claude">Claude (costs credits)</option></select></label>
+      <button class="btn" id="etf-research" type="button">Run research</button>
+    </div></div>
+</section>
+
+<section id="tab-fx" hidden>
+  <h2>Currency strategies</h2>
+  <p class="muted" id="fx-sub"></p>
+  <div id="fx-deployments"></div>
+  <div class="panel">
+    <div class="head"><h3>Strategies tested</h3>
+      <div class="row"><label>Pair <select id="fx-pair"></select></label>
+        <label>Result <select id="fx-status"><option value="">Any</option><option value="passed">Passed</option><option value="backtest_ready">Not yet backtested</option><option value="no_edge">No edge found</option><option value="rejected">Rejected in review</option></select></label></div></div>
+    <div class="scroll tall" id="fx-board"></div>
+  </div>
+  <div class="panel"><h3>Test a new idea</h3>
+    <p class="small muted">Write the idea as one sentence. It is turned into exact rules, reviewed, and saved as a strategy you can then backtest.</p>
+    <label>Idea <textarea id="dev-idea" placeholder="For example: Breakouts of the London morning range continue when volatility is high"></textarea></label>
+    <div class="row" style="margin-top:10px">
+      <label>Pair <select id="dev-pair"></select></label>
+      <label>Bars <select id="dev-tf"><option>15m</option><option>1h</option><option>30m</option><option>5m</option></select></label>
+      <label>Who writes the rules <select id="dev-agents"><option value="rules">Built-in (free)</option><option value="claude">Claude (costs credits)</option></select></label>
+      <button class="btn" id="dev-run" type="button">Build strategy</button>
+    </div></div>
+  <div class="panel"><h3>Backtest or improve</h3>
+    <div class="row">
+      <label>Strategy numbers <input id="bt-ids" placeholder="75, 76" style="width:150px"></label>
+      <label>Spread (bps) <input id="bt-spread" type="number" min="0" max="20" step="0.1" value="1.4" style="width:90px"></label>
+      <label><span>Also test variations</span><select id="bt-vary"><option value="no">No</option><option value="yes">Yes</option></select></label>
+      <label>Who evaluates <select id="bt-agents"><option value="rules">Built-in (free)</option><option value="claude">Claude (costs credits)</option></select></label>
+      <button class="btn" id="bt-run" type="button">Run backtest</button>
+      <button class="btn quiet" id="imp-run" type="button">Improve the first one</button>
+    </div></div>
+  <div class="panel"><h3>Ask the data a question</h3>
+    <label>Question <textarea id="study-q" placeholder="For example: Do moves in the London session carry into New York?"></textarea></label>
+    <div class="row" style="margin-top:10px">
+      <label>Pair <select id="study-pair"></select></label>
+      <label>Bars <select id="study-tf"><option>15m</option><option>1h</option><option>30m</option><option>5m</option></select></label>
+      <label>Who answers <select id="study-agents"><option value="rules">Built-in (free)</option><option value="claude">Claude (costs credits)</option></select></label>
+      <button class="btn" id="study-run" type="button">Run study</button>
+    </div></div>
+</section>
+
+<section id="tab-practice" hidden>
+  <h2>Practice account</h2>
+  <p class="muted">Your OANDA practice account. The money is virtual. Orders you place here are real orders on that practice account, with a stop always attached.</p>
+  <div id="practice-setup"></div>
+  <div class="panel"><div class="head"><h3>Account</h3><button class="btn quiet tiny" id="practice-load" type="button">Load from OANDA</button></div><div id="practice-account" class="muted">Not loaded yet.</div></div>
+  <div class="panel"><h3>Place a practice order</h3>
+    <div class="row">
+      <label>Pair <select id="ord-pair"></select></label>
+      <label>Side <select id="ord-side"><option value="buy">Buy</option><option value="sell">Sell</option></select></label>
+      <label>Units <input id="ord-units" type="number" min="1" step="1" value="1000" style="width:120px"></label>
+      <label>Stop distance (pips) <input id="ord-stop" type="number" min="1" step="1" value="20" style="width:110px"></label>
+      <label>Target (pips, optional) <input id="ord-target" type="number" min="1" step="1" style="width:110px"></label>
+      <button class="btn" id="ord-review" type="button">Review order</button>
+    </div>
+    <p class="small muted" style="margin-top:10px">The order is refused if it is worth more than the account's value, if the kill switch is on, or if an automated deployment is already trading that pair.</p>
+  </div>
+  <div class="panel"><h3>Orders placed by hand</h3><div class="scroll" id="manual-orders"></div></div>
+</section>
+
+<section id="tab-reports" hidden>
+  <h2>Reports</h2>
+  <p class="muted">Every study, build, backtest and research run writes a report. Newest first.</p>
+  <div class="panel"><div class="row"><label style="flex:1 1 320px">Report <select id="report-pick" style="width:100%"></select></label></div><pre id="report-text" style="margin-top:14px" class="muted">Choose a report.</pre></div>
+</section>
+
+<section id="tab-activity" hidden>
+  <h2>Activity</h2>
+  <p class="muted">Actions started from this page since it was opened. Select one to read its output.</p>
+  <div class="panel"><div class="scroll" id="jobs"></div></div>
+</section>
+
+</main>
+</div>
+
+<aside id="drawer" hidden aria-live="polite"><header><b id="drawer-title"></b><span class="chip" id="drawer-state"></span><button type="button" id="drawer-close">Close</button></header><pre id="drawer-out"></pre></aside>
+<div id="toast" hidden role="status"></div>
+<dialog id="ask"><form method="dialog"><h3 id="ask-title"></h3><div id="ask-body"></div><div id="ask-fields"></div>
+  <div class="row"><button class="btn quiet" value="cancel" type="button" id="ask-cancel">Cancel</button><button class="btn" id="ask-ok" type="submit"></button></div></form></dialog>
+
+<script nonce="__NONCE__">
+"use strict";
+const TOKEN = "__TOKEN__";
+const TABS = [["overview", "Overview"], ["etf", "ETF paper trading"], ["fx", "Currency strategies"], ["practice", "Practice account"], ["reports", "Reports"], ["activity", "Activity"]];
+const $ = (id) => document.getElementById(id);
+let state = null, tab = "overview", watching = null;
+
+// ---- small helpers ----
+function el(tag, attrs, ...kids) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") node.className = value;
+    else if (key === "click") node.addEventListener("click", value);
+    else node.setAttribute(key, value === true ? "" : value);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) node.append(kid instanceof Node ? kid : String(kid));
+  return node;
+}
+const fill = (id, ...kids) => { const node = $(id); node.replaceChildren(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false)); return node; };
+const num = (x, d = 0) => (x === null || x === undefined || Number.isNaN(x)) ? "–" : Number(x).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+const pct = (x, d = 1) => (x === null || x === undefined) ? "–" : (x > 0 ? "+" : "") + (x * 100).toFixed(d) + "%";
+const plainPct = (x, d = 1) => (x === null || x === undefined) ? "–" : (x * 100).toFixed(d) + "%";
+const sign = (x) => (x === null || x === undefined || x === 0) ? "" : (x > 0 ? "pos" : "neg");
+const when = (iso) => { if (!iso) return "never"; const d = new Date(iso); return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }); };
+const remember = (key, value) => { try { if (value === undefined) return localStorage.getItem(key) || ""; localStorage.setItem(key, value); } catch (e) { return ""; } };
+function table(headers, rows, empty) {
+  if (!rows.length) return el("p", { class: "muted" }, empty || "Nothing here yet.");
+  return el("table", {}, el("thead", {}, el("tr", {}, headers.map((h) => el("th", { class: h.n ? "n" : null }, h.t)))),
+    el("tbody", {}, rows.map((cells) => el("tr", {}, cells.map((c, i) => el("td", { class: [headers[i].n ? "n" : "", (c && c.cls) || ""].join(" ").trim() || null }, c && c.v !== undefined ? c.v : c))))));
+}
+function chip(text, kind) { return el("span", { class: "chip" + (kind ? " " + kind : "") }, text); }
+function toast(message, bad) { const t = $("toast"); t.textContent = message; t.className = bad ? "bad" : ""; t.hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { t.hidden = true; }, bad ? 9000 : 4000); }
+
+async function api(path, options) {
+  const response = await fetch(path, { ...(options || {}), headers: { "X-AutoTrader-Token": TOKEN, "Content-Type": "application/json" } });
+  let body = {};
+  try { body = await response.json(); } catch (e) { /* not JSON */ }
+  if (!response.ok) throw new Error(body.error || ("The dashboard answered " + response.status));
+  return body;
+}
+async function act(action, params) {
+  try {
+    const answer = await api("/api/action", { method: "POST", body: JSON.stringify({ action, params: params || {} }) });
+    if (answer.job) watch(answer.job, answer.label);
+    return answer;
+  } catch (error) { toast(error.message, true); return null; }
+}
+
+// ---- asking before acting ----
+function ask({ title, body, fields = [], ok = "Confirm", danger = false, buy = false }) {
+  return new Promise((resolve) => {
+    const dialog = $("ask");
+    $("ask-title").textContent = title;
+    fill("ask-body", typeof body === "string" ? el("p", {}, body) : body);
+    const inputs = {};
+    fill("ask-fields", fields.map((f) => { inputs[f.name] = el("input", { type: "text", value: f.value || "", placeholder: f.placeholder || "", required: f.required !== false }); return el("label", {}, f.label, inputs[f.name]); }));
+    const button = $("ask-ok"); button.textContent = ok; button.className = "btn" + (danger ? " danger" : buy ? " buy" : "");
+    const finish = (values) => { dialog.close(); dialog.onclose = null; $("ask-cancel").onclick = null; dialog.querySelector("form").onsubmit = null; resolve(values); };
+    dialog.querySelector("form").onsubmit = (event) => { event.preventDefault(); const values = {}; for (const [name, input] of Object.entries(inputs)) values[name] = input.value.trim(); finish(values); };
+    $("ask-cancel").onclick = () => finish(null);
+    dialog.onclose = () => resolve(null);
+    dialog.showModal();
+  });
+}
+async function signOff(title, body, ok, extra) {
+  const values = await ask({ title, body, ok, fields: [{ name: "by", label: "Your name (recorded with this decision)", value: remember("by") }, ...(extra || [])] });
+  if (values && values.by) remember("by", values.by);
+  return values;
+}
+
+// ---- watching a running action ----
+function watch(id, label) {
+  watching = id; $("drawer").hidden = false; $("drawer-title").textContent = label || "Working"; $("drawer-out").textContent = "";
+  const badge = $("drawer-state"); badge.textContent = "running"; badge.className = "chip warn";
+  const poll = async () => {
+    if (watching !== id) return;
+    try {
+      const job = await api("/api/job?id=" + id);
+      $("drawer-title").textContent = job.label; const out = $("drawer-out"); out.textContent = job.output || "(no output yet)"; out.scrollTop = out.scrollHeight;
+      if (job.status === "running") { setTimeout(poll, 900); return; }
+      badge.textContent = job.status === "done" ? "finished" : "failed"; badge.className = "chip " + (job.status === "done" ? "good" : "bad");
+      refresh();
+    } catch (error) { badge.textContent = "lost contact"; badge.className = "chip bad"; }
+  };
+  poll();
+}
+
+// ---- drawing ----
+function drawRail() {
+  const on = state.safety.kill_switch;
+  $("ks-allow").setAttribute("aria-pressed", String(!on)); $("ks-block").setAttribute("aria-pressed", String(on));
+  $("rail-note").textContent = on ? "Kill switch is on: no new paper or practice orders will be placed." : "Virtual money only. Real-money trading is not installed.";
+}
+function drawNav() {
+  const counts = { etf: state.etf.deployments.filter((d) => d.status === "active").length || "", fx: state.fx.strategies.length || "",
+    reports: state.reports.length || "", activity: state.jobs.filter((j) => j.status === "running").length || "" };
+  fill("nav", TABS.map(([key, label]) => el("button", { type: "button", "aria-current": key === tab ? "page" : null, click: () => show(key) }, el("span", {}, label), el("span", { class: "count" }, counts[key] || ""))));
+  for (const [key] of TABS) $("tab-" + key).hidden = key !== tab;
+}
+function show(key) { tab = key; remember("tab", key); drawNav(); window.scrollTo(0, 0); }
+
+function statusChip(status) {
+  const kind = { active: "good", paused: "warn", stopped: "bad", degraded: "bad" }[status] || "";
+  return chip(status, kind);
+}
+function healthChip(monitor) {
+  if (!monitor) return chip("not checked yet");
+  const label = { healthy: "in line with backtest", watch: "watch", too_early: "too early to judge", degraded: "degraded", underperforming: "behind backtest" }[monitor.verdict] || String(monitor.verdict).replace(/_/g, " ");
+  return chip(label, monitor.verdict === "healthy" ? "good" : monitor.verdict === "too_early" ? "" : "warn");
+}
+
+function drawOverview() {
+  const etf = state.etf.deployments, fx = state.fx.deployments, s = state.safety;
+  $("overview-sub").textContent = "As of " + when(state.generated_at) + ". This page refreshes itself.";
+  const needs = [];
+  if (s.kill_switch) needs.push(el("div", { class: "banner bad" }, "The kill switch is on. Nothing will place new orders until you set Orders to Allowed."));
+  const waiting = state.etf.leaderboard.filter((e) => e.status === "validated").length;
+  const paused = [...etf, ...fx].filter((d) => d.status === "paused");
+  if (paused.length) needs.push(el("div", { class: "banner" }, paused.length + " deployment" + (paused.length > 1 ? "s are" : " is") + " paused and waiting for you to resume or stop."));
+  if (state.fx.alerts.length) needs.push(el("div", { class: "banner" }, state.fx.alerts.length + " alert" + (state.fx.alerts.length > 1 ? "s" : "") + " on currency deployments. See Currency strategies."));
+  if (waiting && !etf.length) needs.push(el("div", { class: "banner info" }, waiting + " ETF strategies passed every test and can be approved for paper trading."));
+  fill("needs", needs);
+
+  const rows = [
+    ...etf.map((d) => [d.name, "ETF portfolio, simulation", statusChip(d.status), { v: num(d.equity) }, { v: pct(d.return, 2), cls: sign(d.return) }, { v: d.days }, d.last_date || "never", healthChip(d.monitor)]),
+    ...fx.map((d) => [d.name + " (" + d.symbol + " " + d.timeframe + ")", d.broker === "oanda_practice" ? "Currency, OANDA practice" : "Currency, simulation", statusChip(d.status), "–", "–", "–", when(d.last_bar), chip("see tab")]),
+  ];
+  fill("running", table([{ t: "Strategy" }, { t: "Kind" }, { t: "State" }, { t: "Value", n: 1 }, { t: "Return", n: 1 }, { t: "Days", n: 1 }, { t: "Last day" }, { t: "Health" }], rows,
+    "Nothing is paper trading. Approve a strategy on the ETF tab to start one."));
+
+  const sch = state.schedule;
+  fill("setup", el("ul", { class: "plain" },
+    el("li", {}, "Daily schedule: ", sch.installed ? (sch.loaded ? "on, " + sch.when + ". Last ran " + when(sch.last_run) + "." : "installed but switched off.") : "not installed. Paper deployments only move when you press Step."),
+    el("li", {}, "Claude key: ", s.anthropic_key ? "set. Actions marked “costs credits” will use it." : "not set. The built-in stand-ins do the research."),
+    el("li", {}, "OANDA practice keys: ", s.oanda_keys ? "set." : "not set. The Practice account tab will not work until they are in .env."),
+    el("li", {}, "Real-money trading: not installed. Nothing on this page can reach a live account.")));
+  fill("data", table([{ t: "Series" }, { t: "From" }, { t: "To" }, { t: "Bars", n: 1 }, { t: "Quality" }, { t: "Updated" }],
+    state.data.map((d) => [d.symbol + " " + d.timeframe, d.first, d.last, { v: num(d.rows) }, chip(String(d.verdict).toUpperCase(), d.verdict === "pass" ? "good" : d.verdict === "warn" ? "warn" : "bad"), when(d.updated_at)]),
+    "No currency data downloaded yet."));
+}
+
+function curve(points, start) {
+  if (points.length < 2) return el("p", { class: "muted small" }, "The value chart appears after two trading days.");
+  const W = 900, H = 170, pad = 8, values = points.map((p) => p.equity);
+  const lo = Math.min(...values, start), hi = Math.max(...values, start), span = (hi - lo) || 1;
+  const x = (i) => pad + (i / (points.length - 1)) * (W - 2 * pad), y = (v) => H - pad - ((v - lo) / span) * (H - 2 * pad);
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H); svg.setAttribute("class", "curve"); svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("role", "img"); svg.setAttribute("aria-label", "Account value from " + points[0].date + " to " + points[points.length - 1].date);
+  const base = document.createElementNS(ns, "line");
+  for (const [k, v] of Object.entries({ x1: pad, x2: W - pad, y1: y(start), y2: y(start), stroke: "#9AA8BB", "stroke-dasharray": "4 4", "vector-effect": "non-scaling-stroke" })) base.setAttribute(k, v);
+  const line = document.createElementNS(ns, "polyline");
+  line.setAttribute("points", points.map((p, i) => x(i).toFixed(1) + "," + y(p.equity).toFixed(1)).join(" "));
+  for (const [k, v] of Object.entries({ fill: "none", stroke: "#1D4C9A", "stroke-width": 2, "vector-effect": "non-scaling-stroke" })) line.setAttribute(k, v);
+  svg.append(base, line);
+  return el("div", {}, svg, el("p", { class: "muted small" }, points[0].date + " to " + points[points.length - 1].date + ". The dashed line is the starting value."));
+}
+
+function drawEtf() {
+  const deps = state.etf.deployments;
+  fill("etf-deployments", deps.length ? deps.map((d) => {
+    const targets = Object.entries(d.pending || {}).sort((a, b) => b[1] - a[1]);
+    const stopped = d.status === "stopped";
+    return el("div", { class: "panel" },
+      el("div", { class: "head" }, el("h3", {}, d.name + " ", statusChip(d.status)),
+        el("div", { class: "row" },
+          !stopped && el("button", { class: "btn tiny", type: "button", click: () => act("etf_step", { id: d.id }) }, "Step now"),
+          el("button", { class: "btn quiet tiny", type: "button", click: () => act("etf_monitor") }, "Check health"),
+          d.status === "paused" && el("button", { class: "btn quiet tiny", type: "button", click: async () => { const v = await signOff("Resume paper trading", "The deployment will start taking positions again.", "Resume"); if (v) act("etf_resume", { id: d.id, by: v.by }); } }, "Resume"),
+          !stopped && el("button", { class: "btn quiet tiny", type: "button", click: async () => { const v = await ask({ title: "Stop this paper deployment for good?", body: "It cannot be restarted. Its history is kept.", ok: "Stop deployment", danger: true, fields: [{ name: "reason", label: "Reason" }] }); if (v) act("etf_stop", { id: d.id, reason: v.reason }); } }, "Stop"))),
+      d.status_reason && el("div", { class: "banner" }, d.status_reason),
+      el("div", { class: "stats" },
+        el("div", { class: "stat" }, el("b", {}, num(d.equity)), el("span", {}, "value (virtual)")),
+        el("div", { class: "stat" }, el("b", { class: sign(d.return) }, pct(d.return, 2)), el("span", {}, "since start")),
+        el("div", { class: "stat" }, el("b", {}, plainPct(d.exposure, 0)), el("span", {}, "invested")),
+        el("div", { class: "stat" }, el("b", {}, d.days), el("span", {}, "trading days")),
+        el("div", { class: "stat" }, el("b", {}, d.last_date || "never"), el("span", {}, "last day processed"))),
+      curve(d.curve, d.initial_equity),
+      el("h3", {}, "Health"), el("p", {}, healthChip(d.monitor), d.monitor ? "  checked " + when(d.monitor.created_at) : ""),
+      d.monitor && d.monitor.findings && d.monitor.findings.length ? el("ul", { class: "plain small" }, d.monitor.findings.map((f) => el("li", {}, f))) : null,
+      el("h3", {}, "Holdings"),
+      table([{ t: "ETF" }, { t: "Shares", n: 1 }], d.positions.map((p) => [p.symbol, { v: num(p.shares, 2) }]), "No holdings yet."),
+      targets.length ? el("div", {}, el("h3", {}, "Next targets"), el("p", { class: "small muted" }, "Decided at the close of " + (d.pending_date || "the last day") + ". Filled at the next open when the next day is stepped."),
+        table([{ t: "ETF" }, { t: "Share of account", n: 1 }], targets.map(([sym, w]) => [sym, { v: plainPct(w, 1) }]))) : null,
+      el("h3", {}, "Recent simulated trades"),
+      table([{ t: "Date" }, { t: "ETF" }, { t: "Shares", n: 1 }, { t: "Price", n: 1 }, { t: "Cost", n: 1 }], d.fills.map((f) => [f.date, f.symbol, { v: num(f.shares, 2), cls: sign(f.shares) }, { v: num(f.price, 2) }, { v: num(f.cost, 2) }]), "No trades yet."));
+  }) : el("div", { class: "banner info" }, "Nothing is paper trading yet. Approve a strategy below, then start it."));
+
+  const all = $("etf-filter").value === "all";
+  const rows = state.etf.leaderboard.filter((e) => all || e.status !== "rejected").map((e) => {
+    let action = null;
+    if (e.status === "validated") action = el("button", { class: "btn tiny", type: "button", click: async () => {
+      const v = await signOff("Approve “" + e.name + "” for paper trading?", "This records your sign-off. It allows simulated trading only; no order goes to any broker.", "Approve");
+      if (v) act("etf_approve", { id: e.id, by: v.by }); } }, "Approve");
+    if (e.status === "approved") action = el("button", { class: "btn tiny", type: "button", click: async () => {
+      const v = await ask({ title: "Start paper trading “" + e.name + "”?", body: "A simulated account with 100,000 of virtual capital is created.", ok: "Start paper trading" });
+      if (v) act("etf_deploy", { id: e.id }); } }, "Start paper trading");
+    const label = e.status === "rejected" ? "failed " + String(e.failed_gate || "").replace(/_/g, " ") : e.status === "validated" ? "passed" : e.status + (e.approved_by ? " by " + e.approved_by : "");
+    return [{ v: e.id }, e.name, chip(label, e.status === "rejected" ? "" : "good"), { v: num(e.sharpe, 2) }, { v: num(e.holdout_sharpe, 2) }, { v: plainPct(e.cagr) }, { v: plainPct(e.holdout_cagr) }, { v: plainPct(e.max_drawdown) }, action || ""];
+  });
+  const bench = state.etf.leaderboard.find((e) => e.benchmark_holdout_cagr !== null && e.benchmark_holdout_cagr !== undefined);
+  fill("etf-board", table([{ t: "No.", n: 1 }, { t: "Strategy" }, { t: "Result" }, { t: "Sharpe, training", n: 1 }, { t: "Sharpe, unseen", n: 1 }, { t: "Return a year, training", n: 1 }, { t: "Return a year, unseen", n: 1 }, { t: "Worst drop", n: 1 }, { t: "" }], rows, "No strategies tested yet. Run research below."),
+    bench ? el("p", { class: "small muted", style: "margin-top:10px" }, "For comparison, holding the S&P 500 returned " + plainPct(bench.benchmark_cagr) + " a year in training and " + plainPct(bench.benchmark_holdout_cagr) + " on the unseen period.") : null);
+}
+
+function pairOptions(id, pairs) {
+  const node = $(id), keep = node.value;
+  node.replaceChildren(...pairs.map((p) => el("option", { value: p }, p)));
+  if (pairs.includes(keep)) node.value = keep;
+}
+function drawFx() {
+  const fx = state.fx, held = [...new Set(state.data.map((d) => d.symbol))];
+  const passed = fx.strategies.filter((s) => ["candidate", "validated"].includes(s.status)).length;
+  $("fx-sub").textContent = fx.strategies.length + " strategies tested on " + (held.join(" and ") || "no pairs yet") + ". " + (passed ? passed + " passed." : "None has passed, so there is nothing to deploy.") + " " + fx.lessons + " lessons recorded.";
+  for (const id of ["dev-pair", "study-pair", "ord-pair"]) pairOptions(id, held.length ? held : ["EURUSD"]);
+  const pick = $("fx-pair"), keep = pick.value;
+  pick.replaceChildren(el("option", { value: "" }, "All"), ...[...new Set(fx.strategies.map((s) => s.symbol + " " + s.timeframe))].map((p) => el("option", { value: p }, p)));
+  pick.value = [...pick.options].some((o) => o.value === keep) ? keep : "";
+
+  fill("fx-deployments", fx.deployments.length ? el("div", { class: "panel" }, el("h3", {}, "Paper deployments"),
+    table([{ t: "No.", n: 1 }, { t: "Strategy" }, { t: "Where" }, { t: "State" }, { t: "Last bar" }, { t: "" }], fx.deployments.map((d) => [{ v: d.id }, d.name + " (" + d.symbol + " " + d.timeframe + ")", d.broker === "oanda_practice" ? "OANDA practice" : "Simulation", statusChip(d.status), when(d.last_bar),
+      el("div", { class: "row" },
+        d.status === "active" && el("button", { class: "btn quiet tiny", type: "button", click: async () => { const v = await signOff("Pause deployment " + d.id + "?", "It may close its position but will open no new ones.", "Pause"); if (v) act("fx_pause", { id: d.id, by: v.by }); } }, "Pause"),
+        d.status === "paused" && el("button", { class: "btn quiet tiny", type: "button", click: async () => { const v = await signOff("Resume deployment " + d.id + "?", "It will take new trades again.", "Resume"); if (v) act("fx_resume", { id: d.id, by: v.by }); } }, "Resume"),
+        d.status !== "stopped" && el("button", { class: "btn quiet tiny", type: "button", click: async () => { const v = await signOff("Stop deployment " + d.id + " for good?", "It cannot be restarted.", "Stop deployment"); if (v) act("fx_stop", { id: d.id, by: v.by }); } }, "Stop"))])),
+    el("div", { class: "row", style: "margin-top:12px" }, el("button", { class: "btn tiny", type: "button", click: () => act("fx_step") }, "Step now"), el("button", { class: "btn quiet tiny", type: "button", click: () => act("fx_monitor") }, "Check health")),
+    fx.alerts.length ? el("div", {}, el("h3", {}, "Alerts"), table([{ t: "When" }, { t: "Deployment", n: 1 }, { t: "Kind" }, { t: "Message" }], fx.alerts.map((a) => [when(a.at), { v: a.deployment_id }, chip(a.kind, a.severity === "critical" ? "bad" : "warn"), a.message]))) : null) : null);
+
+  const want = $("fx-status").value, pair = pick.value;
+  const rows = fx.strategies.filter((s) => (!pair || s.symbol + " " + s.timeframe === pair) && (!want || (want === "passed" ? ["candidate", "validated"].includes(s.status) : s.status === want))).reverse().map((s) => {
+    const good = ["candidate", "validated"].includes(s.status);
+    const actions = good ? el("div", { class: "row" },
+      el("button", { class: "btn tiny", type: "button", click: () => act("fx_check", { id: s.id }) }, "Run stages 01 to 04"),
+      el("button", { class: "btn quiet tiny", type: "button", click: async () => {
+        const v = await signOff("Start paper trading strategy " + s.id + "?", "It must have passed stages 01 to 04. Choose where the orders go on the next step.", "Start in simulation");
+        if (v) act("fx_paper", { id: s.id, by: v.by, broker: "simulated" }); } }, "Paper trade"),
+      el("button", { class: "btn quiet tiny", type: "button", click: async () => {
+        const v = await signOff("Paper trade strategy " + s.id + " on the OANDA practice account?", "Its orders will go to your practice account (virtual money) each time currency deployments are stepped.", "Start on practice account");
+        if (v) act("fx_paper", { id: s.id, by: v.by, broker: "oanda_practice" }); } }, "Paper trade on OANDA practice"),
+      el("button", { class: "btn quiet tiny", type: "button", click: async () => {
+        const v = await signOff("Record your stage 06 approval for strategy " + s.id + "?", "This is the human approval gate. It does not start real-money trading: no live broker is installed.", "Record approval");
+        if (v) act("fx_approve", { id: s.id, by: v.by }); } }, "Approve (stage 06)")) : "";
+    return [{ v: s.id }, s.name, s.symbol + " " + s.timeframe, String(s.family).replace(/_/g, " "), chip(s.status_label, good ? "good" : s.status === "backtest_ready" ? "warn" : ""), { v: num(s.trades) },
+      { v: s.expectancy_bps === null || s.expectancy_bps === undefined ? "–" : num(s.expectancy_bps, 2), cls: sign(s.expectancy_bps) },
+      { v: s.gross_expectancy_bps === null || s.gross_expectancy_bps === undefined ? "–" : num(s.gross_expectancy_bps, 2), cls: sign(s.gross_expectancy_bps) }, { v: pct(s.net_return), cls: sign(s.net_return) }, actions];
+  });
+  fill("fx-board", table([{ t: "No.", n: 1 }, { t: "Strategy" }, { t: "Pair" }, { t: "Type" }, { t: "Result" }, { t: "Trades", n: 1 }, { t: "Per trade after costs (bps)", n: 1 }, { t: "Before costs (bps)", n: 1 }, { t: "Net", n: 1 }, { t: "" }], rows, "No strategies match."));
+}
+
+function drawPracticeStatic() {
+  fill("practice-setup", state.safety.oanda_keys ? null : el("div", { class: "banner" }, "OANDA practice keys are not set. Add OANDA_API_TOKEN and OANDA_ACCOUNT_ID to .env, then restart the dashboard."));
+  fill("manual-orders", table([{ t: "When" }, { t: "What" }, { t: "Pair" }, { t: "Units", n: 1 }, { t: "Price", n: 1 }, { t: "Stop", n: 1 }, { t: "Outcome" }],
+    state.manual_orders.map((o) => [when(o.at), o.kind === "close" ? "Close position" : (o.side === "buy" ? "Buy" : "Sell"), o.symbol, { v: num(o.units) }, { v: o.price ? num(o.price, 5) : "–" }, { v: o.stop ? num(o.stop, 5) : "–" },
+      chip(o.status + (o.reason ? ": " + o.reason : o.detail ? ": " + o.detail : ""), o.status === "filled" ? "good" : "bad")]), "No orders placed by hand yet."));
+}
+async function loadPractice() {
+  const box = fill("practice-account", el("span", { class: "muted" }, "Asking OANDA…"));
+  try {
+    const pairs = [...new Set(state.data.map((d) => d.symbol))];
+    const view = await api("/api/practice?symbols=" + encodeURIComponent((pairs.length ? pairs : ["EURUSD"]).join(",")));
+    box.className = "";
+    fill("practice-account",
+      el("div", { class: "stats" },
+        el("div", { class: "stat" }, el("b", {}, num(view.account.nav, 2) + " " + view.account.currency), el("span", {}, "account value (virtual)")),
+        el("div", { class: "stat" }, el("b", {}, view.account.open_trades), el("span", {}, "open trades")),
+        el("div", { class: "stat" }, el("b", {}, view.account.id), el("span", {}, "account ending"))),
+      table([{ t: "Pair" }, { t: "Bid", n: 1 }, { t: "Ask", n: 1 }, { t: "Spread (bps)", n: 1 }, { t: "Market" }, { t: "Your position (units)", n: 1 }, { t: "" }], view.pairs.map((p) => [p.symbol, { v: num(p.bid, 5) }, { v: num(p.ask, 5) }, { v: num(p.spread_bps, 2) },
+        chip(p.tradeable ? "open" : "closed", p.tradeable ? "good" : "warn"), { v: num(p.position), cls: sign(p.position) },
+        p.position ? el("button", { class: "btn quiet tiny", type: "button", click: async () => {
+          const v = await ask({ title: "Close the whole " + p.symbol + " position?", body: num(Math.abs(p.position)) + " units, " + (p.position > 0 ? "long" : "short") + ", closed at the market price on the practice account.", ok: "Close position", danger: true });
+          if (!v) return; try { const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "practice_close", params: { symbol: p.symbol, confirm: true } }) }); toast("Close " + r.result.status + (r.result.price ? " at " + r.result.price : "")); } catch (e) { toast(e.message, true); }
+          refresh(); loadPractice(); } }, "Close") : ""])),
+      el("p", { class: "small muted", style: "margin-top:8px" }, "Read from OANDA at " + when(view.checked_at) + "."));
+  } catch (error) { fill("practice-account", el("div", { class: "banner bad" }, error.message)); }
+}
+async function reviewOrder() {
+  const params = { symbol: $("ord-pair").value, side: $("ord-side").value, units: Number($("ord-units").value), stop_pips: Number($("ord-stop").value), target_pips: $("ord-target").value ? Number($("ord-target").value) : null };
+  if (!Number.isInteger(params.units) || params.units < 1) { toast("Units must be a whole number of 1 or more.", true); return; }
+  if (!(params.stop_pips >= 1)) { toast("A stop distance of at least 1 pip is needed.", true); return; }
+  const lines = el("ul", { class: "plain" },
+    el("li", {}, (params.side === "buy" ? "Buy " : "Sell ") + num(params.units) + " units of " + params.symbol + " at the market price"),
+    el("li", {}, "Stop " + params.stop_pips + " pips away" + (params.target_pips ? ", target " + params.target_pips + " pips away" : ", no target")),
+    el("li", {}, "On your OANDA practice account. Virtual money."));
+  const v = await ask({ title: "Place this practice order?", body: lines, ok: params.side === "buy" ? "Place buy order" : "Place sell order", buy: params.side === "buy", danger: params.side === "sell" });
+  if (!v) return;
+  try {
+    const r = await api("/api/action", { method: "POST", body: JSON.stringify({ action: "practice_order", params: { ...params, confirm: true } }) });
+    toast(r.result.status === "filled" ? "Filled at " + r.result.price : "Not filled: " + (r.result.reason || r.result.status), r.result.status !== "filled");
+  } catch (error) { toast(error.message, true); }
+  refresh(); loadPractice();
+}
+
+function drawReports() {
+  const pick = $("report-pick"), keep = pick.value;
+  pick.replaceChildren(el("option", { value: "" }, state.reports.length ? "Choose a report" : "No reports yet"), ...state.reports.map((r) => el("option", { value: r.name }, r.name.replace(/\.md$/, "") + "  (" + when(r.modified) + ")")));
+  if ([...pick.options].some((o) => o.value === keep)) pick.value = keep;
+}
+async function openReport() {
+  const name = $("report-pick").value, box = $("report-text");
+  if (!name) { box.textContent = "Choose a report."; box.className = "muted"; return; }
+  try { const r = await api("/api/report?name=" + encodeURIComponent(name)); box.className = ""; box.textContent = r.text; } catch (error) { box.className = "muted"; box.textContent = error.message; }
+}
+function drawJobs() {
+  fill("jobs", table([{ t: "Started" }, { t: "Action" }, { t: "State" }, { t: "Command" }, { t: "" }], state.jobs.map((j) => [when(j.started_at), j.label, chip(j.status === "done" ? "finished" : j.status, j.status === "done" ? "good" : j.status === "failed" ? "bad" : "warn"),
+    el("span", { class: "small muted" }, j.command), el("button", { class: "btn quiet tiny", type: "button", click: () => watch(j.id, j.label) }, "Output")]), "Nothing has been run from this page yet."));
+}
+
+function draw() { drawRail(); drawNav(); drawOverview(); drawEtf(); drawFx(); drawPracticeStatic(); drawReports(); drawJobs(); }
+async function refresh() {
+  try { state = await api("/api/state"); draw(); }
+  catch (error) { toast(error.message + " Is the dashboard still running?", true); }
+}
+
+// ---- wiring the fixed controls ----
+function costsCredits(select) { return $(select).value === "claude"; }
+async function okToSpend(what) { return ask({ title: "Run " + what + " with Claude?", body: "This uses your Anthropic API credits. The cost depends on the run and is shown in the Anthropic Console, not here.", ok: "Run with Claude" }); }
+function ids(text) { return text.split(/[\s,]+/).filter(Boolean).map(Number).filter((n) => Number.isInteger(n) && n > 0); }
+
+$("ks-block").addEventListener("click", () => { if (!state.safety.kill_switch) act("kill_switch", { state: "on" }); });
+$("ks-allow").addEventListener("click", async () => {
+  if (!state.safety.kill_switch) return;
+  if (await ask({ title: "Allow orders again?", body: "Paper and practice deployments will be able to place orders on their next step.", ok: "Allow orders" })) act("kill_switch", { state: "off" });
+});
+$("drawer-close").addEventListener("click", () => { watching = null; $("drawer").hidden = true; });
+$("data-update").addEventListener("click", () => act("data_update"));
+$("etf-filter").addEventListener("change", drawEtf);
+$("fx-pair").addEventListener("change", drawFx); $("fx-status").addEventListener("change", drawFx);
+$("etf-research").addEventListener("click", async () => {
+  const proposer = $("etf-proposer").value;
+  if (proposer === "claude" && !(await okToSpend("ETF research"))) return;
+  act("etf_research", { iterations: Number($("etf-rounds").value), proposer });
+});
+$("dev-run").addEventListener("click", async () => {
+  if (!$("dev-idea").value.trim()) { toast("Write the idea first.", true); return; }
+  if (costsCredits("dev-agents") && !(await okToSpend("the strategy build"))) return;
+  act("fx_develop", { symbol: $("dev-pair").value, timeframe: $("dev-tf").value, hypothesis: $("dev-idea").value, agents: $("dev-agents").value });
+});
+$("bt-run").addEventListener("click", async () => {
+  const list = ids($("bt-ids").value);
+  if (!list.length) { toast("Enter the strategy numbers to backtest.", true); return; }
+  if (costsCredits("bt-agents") && !(await okToSpend("the evaluation"))) return;
+  act("fx_backtest", { ids: list, spread_bps: Number($("bt-spread").value), vary: $("bt-vary").value === "yes", agents: $("bt-agents").value });
+});
+$("imp-run").addEventListener("click", async () => {
+  const list = ids($("bt-ids").value);
+  if (!list.length) { toast("Enter a strategy number to improve.", true); return; }
+  if (costsCredits("bt-agents") && !(await okToSpend("the improvement loop"))) return;
+  act("fx_improve", { id: list[0], spread_bps: Number($("bt-spread").value), agents: $("bt-agents").value });
+});
+$("study-run").addEventListener("click", async () => {
+  if (!$("study-q").value.trim()) { toast("Write the question first.", true); return; }
+  if (costsCredits("study-agents") && !(await okToSpend("the study"))) return;
+  act("fx_study", { symbol: $("study-pair").value, timeframe: $("study-tf").value, question: $("study-q").value, agents: $("study-agents").value });
+});
+$("practice-load").addEventListener("click", loadPractice);
+$("ord-review").addEventListener("click", reviewOrder);
+$("report-pick").addEventListener("change", openReport);
+
+tab = TABS.some(([key]) => key === remember("tab")) ? remember("tab") : "overview";
+refresh();
+setInterval(() => { if (!document.hidden && !$("ask").open) refresh(); }, 20000);
+</script>
+</body>
+</html>

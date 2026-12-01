@@ -186,7 +186,7 @@ def kill_switch_path() -> Path:
 def load_dotenv(path: str | Path = ".env") -> None:
     """Read KEY=VALUE lines from .env into the environment, without overriding it."""
     file = Path(path)
-    if not file.is_file():
+    if os.environ.get("AUTOTRADER_NO_DOTENV") or not file.is_file():      # tests set this so real keys are never picked up
         return
     for raw in file.read_text().splitlines():
         line = raw.strip()

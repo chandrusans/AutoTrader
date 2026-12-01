@@ -14,6 +14,7 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOTRADER_HOME", str(tmp_path / "home"))
     # Tests must never pick up real keys from .env: that would spend money on Claude and reach a real OANDA account.
     monkeypatch.setattr("autotrader.cli.load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setenv("AUTOTRADER_NO_DOTENV", "1")            # also covers commands started as separate processes
     for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OANDA_API_TOKEN", "OANDA_ACCOUNT_ID"):
         monkeypatch.delenv(name, raising=False)
 

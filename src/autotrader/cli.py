@@ -536,6 +536,13 @@ def cmd_monitor(args, registry: Registry) -> int:
     return 0
 
 
+def cmd_ui(args, registry: Registry) -> int:
+    from .webapp import serve                                # imported here so other commands start as fast as before
+
+    registry.close()                                         # the dashboard opens the database itself, per request
+    return serve(args.port, open_browser=not args.no_open)
+
+
 def cmd_kill(args, registry: Registry) -> int:
     path = kill_switch_path()
     if args.state == "on":
@@ -720,6 +727,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("kill-switch", help="block or allow all paper orders")
     p.add_argument("state", choices=["on", "off"])
     p.set_defaults(func=cmd_kill)
+
+    p = sub.add_parser("ui", help="open the dashboard in your browser (this computer only)")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-open", action="store_true", help="start the dashboard without opening a browser window")
+    p.set_defaults(func=cmd_ui)
     return parser
 
 
