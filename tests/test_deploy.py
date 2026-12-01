@@ -96,6 +96,18 @@ def test_ledger_accounts_add_up(registry, deployed, data, settings):
     assert deployment["cash"] == pytest.approx(100_000 - spent)
 
 
+def test_a_day_still_trading_is_not_stepped(registry, deployed, data, settings):
+    last = data.dates[-1]
+    midday = pd.Timestamp(f"{last:%Y-%m-%d} 12:00", tz="America/New_York")
+    assert paper.last_closed_day(midday) == last - pd.Timedelta(days=1)
+    assert paper.last_closed_day(midday.replace(hour=16, minute=30)) == last
+    assert paper.last_closed_day(pd.Timestamp(f"{last:%Y-%m-%d} 21:45", tz="UTC")) == last          # 16:45 in New York
+    paper.step(registry, deployed, data, settings, start=str(data.dates[-5].date()), log=lambda _: None, now=midday)
+    assert registry.deployment(deployed)["last_date"] == str(data.dates[-2].date())               # the half-formed day waits
+    done = paper.step(registry, deployed, data, settings, log=lambda _: None, now=midday.replace(hour=17))
+    assert len(done) == 1 and registry.deployment(deployed)["last_date"] == str(last.date())
+
+
 def test_first_step_without_a_start_date_only_decides_targets(registry, deployed, data, settings):
     reports = paper.step(registry, deployed, data, settings, log=lambda _: None)
     assert len(reports) == 1 and reports[0]["fills"] == 0 and reports[0]["equity"] == 100_000

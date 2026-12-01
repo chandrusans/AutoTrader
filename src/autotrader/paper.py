@@ -11,6 +11,8 @@ from __future__ import annotations
 import math
 from typing import Callable
 
+import pandas as pd
+
 from .config import Settings
 from .data import MarketData
 from .registry import Registry
@@ -22,6 +24,17 @@ MIN_TRADE_WEIGHT = 0.005   # ignore rebalancing trades smaller than 0.5% of equi
 
 class DeploymentError(RuntimeError):
     """A deployment step was refused."""
+
+
+def last_closed_day(now: pd.Timestamp | None = None) -> pd.Timestamp:
+    """The latest date whose daily bar is final: today once it is 16:30 in New York, otherwise yesterday.
+
+    A data source asked during the session returns today's bar half-formed. Stepping on it would
+    book a price that is not the close and the day would never be corrected.
+    """
+    now = pd.Timestamp.now(tz="America/New_York") if now is None else pd.Timestamp(now).tz_convert("America/New_York")
+    today = now.tz_localize(None).normalize()
+    return today if (now.hour, now.minute) >= (16, 30) else today - pd.Timedelta(days=1)
 
 
 def approve(registry: Registry, experiment_id: int, approved_by: str, note: str | None = None) -> None:
@@ -60,8 +73,9 @@ def step(
     settings: Settings,
     start: str | None = None,
     log: Callable[[str], None] = print,
+    now: pd.Timestamp | None = None,
 ) -> list[dict]:
-    """Advance a paper deployment through every new trading day in ``data``.
+    """Advance a paper deployment through every new trading day in ``data`` whose bar is final.
 
     On each day: fill yesterday's targets at the open, mark the book at the
     close, check the loss limits, then decide the targets for tomorrow. A
@@ -80,7 +94,8 @@ def step(
     elif start:
         days = data.dates[data.dates >= start]
     else:
-        days = data.dates[-1:]
+        days = data.dates[data.dates <= last_closed_day(now)][-1:]
+    days = days[days <= last_closed_day(now)]                 # never step a day that is still trading
     if len(days) == 0:
         return []
 
