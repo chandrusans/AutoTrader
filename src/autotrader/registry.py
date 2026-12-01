@@ -58,6 +58,11 @@ CREATE TABLE IF NOT EXISTS equity (
     equity REAL NOT NULL, cash REAL NOT NULL, exposure REAL NOT NULL,
     PRIMARY KEY (deployment_id, date)
 );
+CREATE TABLE IF NOT EXISTS reports (
+    run_id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL, dataset TEXT NOT NULL, objective TEXT NOT NULL,
+    path TEXT NOT NULL, next_experiments_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS monitor_reports (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     deployment_id INTEGER NOT NULL, created_at TEXT NOT NULL,
@@ -156,9 +161,11 @@ class Registry:
             raise KeyError(f"no experiment with id {experiment_id}")
         return self._experiment(row)
 
-    def experiments(self, dataset: str | None = None, status: str | None = None) -> list[dict]:
+    def experiments(self, dataset: str | None = None, status: str | None = None, run_id: int | None = None) -> list[dict]:
         """All matching experiments, best in-sample Sharpe first."""
         query, args = "SELECT * FROM experiments WHERE 1 = 1", []
+        if run_id is not None:
+            query, args = query + " AND run_id = ?", args + [run_id]
         if dataset:
             query, args = query + " AND dataset = ?", args + [dataset]
         if status:
@@ -186,30 +193,33 @@ class Registry:
 
     # ---- what the research agent is allowed to see -----------------------
 
-    def research_context(self, dataset: str, top: int = 8, recent: int = 10) -> dict:
-        """History for the proposer. In-sample numbers only: holdout results are
-        reduced to pass/fail so the loop cannot optimise against them."""
-        items = self.experiments(dataset=dataset)
-
-        def view(item: dict, with_spec: bool) -> dict:
-            out = {"name": item["name"], "rules": describe_spec(item["spec"]), "in_sample": _round(item["train"])}
-            if item["status"] == "rejected":
-                gate = item["failed_gate"]
-                if gate == "holdout_family":
-                    out["outcome"] = "rejected: passed in-sample, but a close relative already failed the holdout, so this family is closed"
-                elif gate and gate.startswith("holdout"):
-                    out["outcome"] = "rejected: failed the out-of-sample holdout; this family is now closed"
-                else:
-                    out["outcome"] = f"rejected at gate '{gate}'"
-                if gate and not gate.startswith("holdout"):
-                    detail = next((g for g in item["gates"] if g["name"] == gate), None)
-                    if detail:
-                        out["gate_detail"] = f"{detail['detail']}: got {detail['value']:.3f}, needed {detail['threshold']:.3f}"
+    @staticmethod
+    def agent_view(item: dict, with_spec: bool = False) -> dict:
+        """One experiment as the agents may see it: in-sample numbers, and the
+        holdout reduced to pass/fail so the loop cannot optimise against it."""
+        out = {"name": item["name"], "rules": describe_spec(item["spec"]), "in_sample": _round(item["train"])}
+        if item["status"] == "rejected":
+            gate = item["failed_gate"]
+            if gate == "holdout_family":
+                out["outcome"] = "rejected: passed in-sample, but a close relative already failed the holdout, so this family is closed"
+            elif gate and gate.startswith("holdout"):
+                out["outcome"] = "rejected: failed the out-of-sample holdout; this family is now closed"
             else:
-                out["outcome"] = f"{item['status']}: passed every gate including the holdout"
-            if with_spec:
-                out["spec"] = item["spec"].model_dump(mode="json", exclude={"name", "hypothesis"})
-            return out
+                out["outcome"] = f"rejected at gate '{gate}'"
+            if gate and not gate.startswith("holdout"):
+                detail = next((g for g in item["gates"] if g["name"] == gate), None)
+                if detail:
+                    out["gate_detail"] = f"{detail['detail']}: got {detail['value']:.3f}, needed {detail['threshold']:.3f}"
+        else:
+            out["outcome"] = f"{item['status']}: passed every gate including the holdout"
+        if with_spec:
+            out["spec"] = item["spec"].model_dump(mode="json", exclude={"name", "hypothesis"})
+        return out
+
+    def research_context(self, dataset: str, top: int = 8, recent: int = 10) -> dict:
+        """History for the proposer, built from ``agent_view`` only."""
+        items = self.experiments(dataset=dataset)
+        view = self.agent_view
 
         passed = [i for i in items if i["status"] != "rejected"]
         rejected = [i for i in items if i["status"] == "rejected"]
@@ -221,7 +231,34 @@ class Registry:
             "most_recent": [view(i, False) for i in latest],
             "rejections_by_gate": dict(Counter(("holdout" if i["failed_gate"] in ("holdout_sharpe", "holdout_drawdown") else i["failed_gate"]) for i in rejected)),
             "live_feedback": self.live_feedback(dataset),
+            "next_experiments_suggested_by_last_report": self.suggested_experiments(dataset),
         }
+
+    # ---- research reports ----------------------------------------------
+
+    def add_report(self, run_id: int, dataset: str, objective: str, path: str, next_experiments: list[str]) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO reports (run_id, created_at, dataset, objective, path, next_experiments_json) VALUES (?, ?, ?, ?, ?, ?)",
+            (run_id, now(), dataset, objective, path, json.dumps(next_experiments)),
+        )
+        self.db.commit()
+
+    def report(self, run_id: int | None = None) -> dict | None:
+        """One run's report record, or the most recent when no run is named."""
+        if run_id is None:
+            row = self.db.execute("SELECT * FROM reports ORDER BY run_id DESC LIMIT 1").fetchone()
+        else:
+            row = self.db.execute("SELECT * FROM reports WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["next_experiments"] = json.loads(item.pop("next_experiments_json"))
+        return item
+
+    def suggested_experiments(self, dataset: str) -> list[str]:
+        """Next experiments from the latest report on this dataset: the lead's notes to its future self."""
+        row = self.db.execute("SELECT next_experiments_json FROM reports WHERE dataset = ? ORDER BY run_id DESC LIMIT 1", (dataset,)).fetchone()
+        return json.loads(row[0]) if row else []
 
     def live_feedback(self, dataset: str, limit: int = 5) -> list[dict]:
         rows = self.db.execute(

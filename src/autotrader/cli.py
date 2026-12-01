@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from . import paper
-from .claude_proposer import ClaudeProposer, has_credentials
+from .claude_proposer import ClaudeProposer
+from .codegen import render_python
 from .config import DEFAULT_BENCHMARK, DEFAULT_START, DEFAULT_UNIVERSE, Settings, cache_dir, db_path, kill_switch_path, load_dotenv
 from .data import load_market_data
+from .desk import ResearchDesk
+from .llm import StructuredLLM, has_credentials
 from .monitor import review
-from .orchestrator import ResearchLoop
+from .report import save_report
 from .proposers import BaselineProposer
 from .registry import Registry, dataset_key
 from .spec import describe_spec
@@ -63,19 +67,43 @@ def cmd_research(args, registry: Registry) -> int:
     if choice == "auto":
         choice = "claude" if has_credentials() else "baseline"
         if choice == "baseline":
-            print("No Anthropic credentials found (set ANTHROPIC_API_KEY in .env), so the baseline proposer is doing the research.")
-    proposer = ClaudeProposer(settings, effort=args.effort) if choice == "claude" else BaselineProposer(seed=args.seed)
+            print("No Anthropic credentials found (set ANTHROPIC_API_KEY in .env), so the rule-based stand-ins are staffing the desk.")
+    llm = StructuredLLM(effort=args.effort) if choice == "claude" else None
+    proposer = ClaudeProposer(settings, llm=llm) if llm else BaselineProposer(seed=args.seed)
     print(f"Objective: {args.objective}")
-    print(f"Proposer: {proposer.name}" + (f" ({proposer.model})" if choice == "claude" else ""))
-    print(f"Data: {dataset['provider']}, {len(data.symbols)} symbols, {data.dates[0].date()} to {data.dates[-1].date()}")
-    loop = ResearchLoop(data, registry, proposer, settings, _key(dataset), fallback=BaselineProposer(seed=args.seed))
-    summary = loop.run(args.objective, args.iterations, args.per_iteration)
+    print("Agents: " + (f"Claude ({llm.model})" if llm else "rule-based stand-ins (no model)"))
+    print(f"Data: {dataset['provider']}, {len(data.symbols)} symbols, {data.dates[0].date()} to {data.dates[-1].date()}\n")
+    desk = ResearchDesk(data, registry, settings, _key(dataset), proposer, llm=llm, fallback=BaselineProposer(seed=args.seed))
+    result = desk.run(args.objective, args.iterations, args.per_iteration)
+    path = save_report(result, settings, dataset)
+    registry.add_report(result.run_id, _key(dataset), args.objective, str(path), result.review.next_experiments)
+    summary = result.summary
     print(f"\nTested {summary['tested']} strategies; {len(summary['validated'])} passed every gate.")
     for outcome, count in sorted(summary["outcomes"].items()):
         print(f"  {outcome}: {count}")
     print(f"Holdout looks used on this dataset so far: {summary['holdout_looks_total']}. Each look makes the holdout a little less independent.")
-    if summary["validated"]:
-        print("Review with 'autotrader show ID', then 'autotrader approve ID --by YOUR_NAME'.")
+    print(f"Recommendation: {result.review.recommendation}")
+    print(f"\nConsolidated research report: {path}")
+    return 0
+
+
+def cmd_report(args, registry: Registry) -> int:
+    record = registry.report(args.run)
+    if record is None:
+        print("No research report yet. Run 'autotrader research' first." if args.run is None else f"No report for run {args.run}.")
+        return 0 if args.run is None else 1
+    if args.path:
+        print(record["path"])
+        return 0
+    file = Path(record["path"])
+    if not file.is_file():
+        raise RuntimeError(f"the report file is missing: {file}")
+    print(file.read_text())
+    return 0
+
+
+def cmd_code(args, registry: Registry) -> int:
+    print(render_python(registry.get(args.id)["spec"]), end="")
     return 0
 
 
@@ -225,10 +253,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--objective", default="Find robust long-only strategies with better risk-adjusted returns and smaller drawdowns than buying and holding the benchmark.")
     p.add_argument("--iterations", type=int, default=3)
     p.add_argument("--per-iteration", type=int, default=6, help="strategies proposed each iteration")
-    p.add_argument("--proposer", choices=["auto", "claude", "baseline"], default="auto")
-    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="high", help="reasoning effort for the Claude proposer")
+    p.add_argument("--proposer", choices=["auto", "claude", "baseline"], default="auto", help="who staffs the desk: Claude agents or the rule-based stand-ins")
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="high", help="reasoning effort for the Claude agents")
     p.add_argument("--seed", type=int, default=0, help="seed for the baseline proposer")
     p.set_defaults(func=cmd_research)
+
+    p = sub.add_parser("report", help="print the consolidated research report (latest run by default)")
+    p.add_argument("run", type=int, nargs="?", default=None, help="run id")
+    p.add_argument("--path", action="store_true", help="print only the file location")
+    p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("code", help="print one strategy as a standalone Python module")
+    p.add_argument("id", type=int)
+    p.set_defaults(func=cmd_code)
 
     p = sub.add_parser("leaderboard", help="list strategies that passed (or everything with --all)")
     p.add_argument("--status", default=None)

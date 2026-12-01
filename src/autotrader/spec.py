@@ -154,6 +154,26 @@ class StrategySpec(_Strict):
         return int(count)
 
 
+STYLES = ("trend", "momentum", "breakout", "mean_reversion", "low_volatility")
+
+
+def style_of(spec: StrategySpec) -> str:
+    """A plain label for the kind of idea a spec expresses."""
+    entry_left = {c.left.name for c in spec.entry}
+    entry_names = entry_left | {c.right.name for c in spec.entry}
+    if {"highest", "lowest"} & entry_names:
+        return "breakout"
+    if any(c.left.name in ("rsi", "zscore") and c.op in ("<", "crosses_below") for c in spec.entry):
+        return "mean_reversion"
+    if spec.ranking and spec.ranking.by.name in ("volatility", "atr_pct") and not spec.ranking.descending:
+        return "low_volatility"
+    if "roc" in entry_left:
+        return "momentum"
+    if {"sma", "ema"} & entry_names:
+        return "trend"
+    return "other"
+
+
 def describe_spec(spec: StrategySpec) -> str:
     """One readable line per rule, for reports."""
 

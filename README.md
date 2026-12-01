@@ -21,6 +21,33 @@ Research objective
  Human approval ─► Paper trading ─► Performance monitoring ──┘
 ```
 
+## The research desk
+
+Each `autotrader research` run is staffed like a small desk: one lead orchestrator, six specialists, one
+objective.
+
+| Role | What it does | Done by |
+| --- | --- | --- |
+| Lead Orchestrator | Turns the objective into a plan, says what the desk cannot do, reviews the work, sets the next experiments | Claude |
+| Market Analyst | Trends, volatility and regimes across the universe | Calculation, interpreted by Claude |
+| Strategy Researcher | Proposes hypotheses as strategy specs | Claude |
+| Coding Agent | Compiles each spec into a standalone Python module | Compiler (no model) |
+| Backtest Agent | Backtests and validates every spec | Engine (no model) |
+| Quant Analyst | Statistics across the run, including how independent the survivors really are | Calculation, interpreted by Claude |
+| Risk Reviewer | Drawdowns, regime dependence, concentration and other weaknesses | Calculation, interpreted by Claude |
+
+The order of work is fixed in code; the agents decide what to say, not what runs. Every role that uses Claude
+has a rule-based stand-in that writes a plainer version from the same numbers, so the desk works with no API key
+and keeps going if a model call fails. The report records who did each part.
+
+Each run ends in a **consolidated research report** (`autotrader report`) with six sections: research findings,
+strategy specifications, Python code, backtest results, weaknesses and next experiments. The next experiments
+are stored and handed to the lead when it plans the following run.
+
+If the objective asks for something the desk cannot do, the plan says so at the top of the report instead of
+quietly substituting. For example, "Research a EURUSD 15-minute breakout strategy" is run as breakout
+strategies on daily bars over the loaded universe, with both gaps listed.
+
 **This is research software, not financial advice.** It places no real orders: there is no live-broker code in
 the repository, only a simulated paper ledger. A backtest that passes every gate can still lose money.
 
@@ -34,9 +61,9 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/autotrader research
 ```
 
-That downloads about 19 years of daily bars for 22 liquid ETFs, runs three research iterations and prints
-which strategies passed. Without an Anthropic key it uses the built-in baseline proposer. To put Claude in
-charge of the research, copy `.env.example` to `.env` and set `ANTHROPIC_API_KEY`.
+That downloads about 19 years of daily bars for 22 liquid ETFs, runs three research iterations and writes a
+research report. Without an Anthropic key the desk is staffed by rule-based stand-ins. To put Claude in the
+roles, copy `.env.example` to `.env` and set `ANTHROPIC_API_KEY`.
 
 To try everything offline with generated data, add `--provider synthetic` to the commands.
 
@@ -45,8 +72,10 @@ To try everything offline with generated data, add `--provider synthetic` to the
 | Step | Command |
 | --- | --- |
 | Research | `autotrader research --objective "..." --iterations 3 --per-iteration 6` |
+| Read the run's report | `autotrader report` (or `autotrader report 2` for run 2) |
 | See what passed | `autotrader leaderboard` (add `--all` for rejections) |
-| Read one report | `autotrader show 37` |
+| Read one strategy | `autotrader show 37` |
+| See it as Python | `autotrader code 37` |
 | Approve (a person, by name) | `autotrader approve 37 --by "Your Name" --note "why"` |
 | Start paper trading | `autotrader paper deploy 37` |
 | Advance paper trading | `autotrader paper step 1` (run after each market close) |
@@ -61,7 +90,8 @@ research agent. That is the feedback arrow in the diagram.
 
 A strategy is a small JSON spec: entry and exit conditions built from a fixed indicator library, an optional
 cross-sectional ranking, an optional market-regime filter, and position limits. Long-only, daily bars, no
-leverage. The agent can only fill in that spec, so nothing it writes is ever executed as code.
+leverage. The agent can only fill in that spec, so nothing it writes is ever executed as code. The Python in the
+report is compiled from the spec, and the tests check it produces the same portfolios as the engine.
 
 Signals are computed at the close and filled at the next open, with 5 basis points of cost per unit of turnover.
 The last 25% of the history is a holdout that the research loop does not see.
@@ -79,7 +109,8 @@ Each spec must pass these gates on the training period, in order:
 Only then is the spec run once on the holdout, where it needs a Sharpe of at least 0.3 and a drawdown within
 the limit. Two rules keep the loop from learning the holdout:
 
-- The agent is told whether a strategy passed the holdout, never by how much.
+- The agents are told whether a strategy passed the holdout, never by how much. Holdout numbers appear only
+  in the report, which is for you and is never fed back to them.
 - A family gets one look. If a strategy fails the holdout, every strategy with the same indicators and
   operators (differing only in its numbers) is rejected without being shown the holdout again.
 
@@ -106,8 +137,12 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
   important against a second source.
 - ETFs keep survivorship bias small. A universe of individual stocks would need delisted names to be honest.
 - Each holdout look uses up some of the holdout's independence. `autotrader research` prints the running count.
-- The Claude proposer is covered by tests with a stand-in client. It has not yet been run against the live API
-  from this repository.
+- Daily bars and long-only. Intraday timeframes, short selling and leverage are not supported; intraday
+  research would need an intraday data provider and cost model first.
+- The risk reviewer's rule-based flags are deliberately blunt. They prompt a closer look; they do not certify
+  that a strategy is safe.
+- The Claude agents are covered by tests with a stand-in client. They have not yet been run against the live
+  API from this repository.
 
 ## Layout
 
@@ -118,13 +153,18 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
 | `backtest.py`, `metrics.py` | Backtest engine and quant evaluation |
 | `risk.py` | Risk engine: limits, circuit breaker, pre-trade checks |
 | `validation.py` | The gates and the holdout |
-| `proposers.py`, `claude_proposer.py` | Research agents: baseline and Claude |
-| `orchestrator.py` | The research loop |
+| `desk.py`, `agents.py` | The research desk: lead orchestrator and specialists, with rule-based stand-ins |
+| `analysis.py` | The specialists' tools: market brief, quant statistics, risk review |
+| `codegen.py` | Coding agent: spec to Python |
+| `report.py` | The consolidated research report |
+| `proposers.py`, `claude_proposer.py` | Strategy researcher: baseline and Claude |
+| `llm.py` | The one place that calls Claude: structured output, refusal fallback, error handling |
+| `orchestrator.py` | The propose-and-test loop inside each run |
 | `registry.py` | SQLite memory: experiments, approvals, paper ledger, monitoring |
 | `paper.py`, `monitor.py` | Controlled deployment and performance monitoring |
 | `cli.py` | The `autotrader` command |
 
-Local state (data cache, database, kill switch) lives in `var/`, which is not committed.
+Local state (data cache, database, reports, kill switch) lives in `var/`, which is not committed.
 
 ## Tests
 
@@ -134,4 +174,5 @@ Local state (data cache, database, kill switch) lives in `var/`, which is not co
 
 The suite runs offline on generated data. It checks, among other things, that no indicator or signal looks
 ahead, that fills happen at the next open, that nothing is validated on random walks, that in-sample results
-do not change when holdout prices change, and that the approval gate cannot be skipped.
+do not change when holdout prices change, that no agent is ever sent a holdout number, that generated Python
+matches the engine, and that the approval gate cannot be skipped.

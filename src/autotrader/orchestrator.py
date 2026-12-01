@@ -26,6 +26,7 @@ class ResearchLoop:
         dataset: str,
         fallback: Proposer | None = None,
         log: Callable[[str], None] = print,
+        extra_context: dict | None = None,
     ) -> None:
         self.data = data
         self.registry = registry
@@ -34,6 +35,7 @@ class ResearchLoop:
         self.dataset = dataset
         self.fallback = fallback if fallback is not None else BaselineProposer()
         self.log = log
+        self.extra_context = extra_context or {}   # the lead's plan and the market view, shown to the proposer
 
     def _data_summary(self) -> dict:
         split = split_point(self.data, self.settings.validation.holdout_fraction)
@@ -42,7 +44,7 @@ class ResearchLoop:
         return summary
 
     def _propose(self, objective: str, k: int):
-        context = self.registry.research_context(self.dataset)
+        context = {**self.registry.research_context(self.dataset), **self.extra_context}
         summary = self._data_summary()
         try:
             return self.proposer.name, self.proposer.propose(objective, context, k, summary)

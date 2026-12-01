@@ -11,7 +11,7 @@ from typing import Protocol
 
 import numpy as np
 
-from .spec import StrategySpec
+from .spec import StrategySpec, style_of
 from .validation import perturb
 
 
@@ -114,6 +114,7 @@ def _low_volatility(rng: np.random.Generator) -> dict:
 
 
 TEMPLATES = (_trend, _momentum, _mean_reversion, _breakout, _low_volatility)
+TEMPLATE_STYLES = {"trend": _trend, "momentum": _momentum, "mean_reversion": _mean_reversion, "breakout": _breakout, "low_volatility": _low_volatility}
 
 
 def mutate(spec: StrategySpec, rng: np.random.Generator) -> StrategySpec:
@@ -152,6 +153,10 @@ class BaselineProposer:
             for item in [*context.get("passed_all_gates", []), *context.get("best_rejected_by_in_sample_sharpe", [])]
             if "spec" in item and not _holdout_rejected(item)   # never mine a family the holdout rejected
         ]
+        focus = [s for s in context.get("research_plan", {}).get("focus_styles", []) if s in TEMPLATE_STYLES]
+        templates = [TEMPLATE_STYLES[s] for s in focus] or list(TEMPLATES)
+        if focus:
+            leaders = [leader for leader in leaders if style_of(leader) in focus]
         specs: list[StrategySpec] = []
         seen: set[str] = set()
         attempts = 0
@@ -160,7 +165,7 @@ class BaselineProposer:
             if leaders and rng.random() < 0.5:
                 candidate = mutate(leaders[int(rng.integers(len(leaders)))], rng)
             else:
-                template = TEMPLATES[int(rng.integers(len(TEMPLATES)))]
+                template = templates[int(rng.integers(len(templates)))]
                 candidate = StrategySpec.model_validate(template(rng))
             if candidate.spec_hash() not in seen:
                 seen.add(candidate.spec_hash())

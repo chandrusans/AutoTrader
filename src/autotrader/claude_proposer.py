@@ -1,4 +1,4 @@
-"""Research Agents, part 2: Claude as the research lead.
+"""Strategy Researcher: Claude proposes the next strategies to test.
 
 Claude reads the experiment history and proposes new strategy specs as
 structured JSON. It never sees prices or holdout results and nothing it writes
@@ -9,23 +9,13 @@ through the same gates as any other strategy.
 from __future__ import annotations
 
 import json
-import os
-from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from .config import Settings
+from .llm import DEFAULT_MODEL, LLMError, StructuredLLM, has_credentials, to_api_schema  # noqa: F401  (re-exported)
 from .proposers import ProposerError
 from .spec import INDICATOR_HELP, StrategySpec
-
-DEFAULT_MODEL = "claude-fable-5-2"
-# Models that accept the server-side refusal fallback parameter.
-_FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5"}
-_FALLBACK_BETA = "server-side-fallback-2026-07-01"
-_UNSUPPORTED_SCHEMA_KEYS = {
-    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-    "minLength", "maxLength", "minItems", "maxItems", "pattern", "default", "title",
-}
 
 
 class ProposalBatch(BaseModel):
@@ -36,37 +26,15 @@ class ProposalBatch(BaseModel):
 
 
 def api_schema() -> dict:
-    """The proposal schema in the subset of JSON Schema structured outputs accept.
-
-    Numeric and length limits are dropped here and enforced by pydantic when the
-    response is validated.
-    """
-
-    def clean(node):
-        if isinstance(node, dict):
-            out = {k: clean(v) for k, v in node.items() if k not in _UNSUPPORTED_SCHEMA_KEYS}
-            if out.get("type") == "object" and "properties" in out:
-                out["required"] = list(out["properties"])
-                out["additionalProperties"] = False
-            return out
-        if isinstance(node, list):
-            return [clean(item) for item in node]
-        return node
-
-    return clean(ProposalBatch.model_json_schema())
-
-
-def has_credentials() -> bool:
-    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-        return True
-    return (Path.home() / ".config" / "anthropic").is_dir()
+    return to_api_schema(ProposalBatch)
 
 
 def system_prompt(settings: Settings) -> str:
     v, r, c = settings.validation, settings.risk, settings.costs
     indicators = "\n".join(f"- {name}: {text}" for name, text in INDICATOR_HELP.items())
-    return f"""You are the research lead of a systematic trading research program. Each round you read the \
-history of everything tried so far and propose the next strategies to test. Your proposals are backtested and \
+    return f"""You are the strategy researcher on a systematic trading research desk. Each round you read the \
+history of everything tried so far and propose the next strategies to test. The history may carry a research \
+plan from the lead orchestrator and a market view from the market analyst; work within the plan's focus. Your proposals are backtested and \
 validated automatically; you get the results back next round. The goal is strategies that hold up on data \
 nobody has looked at yet, so a proposal that merely fits the past is a failure even if its backtest looks good.
 
@@ -136,78 +104,27 @@ def user_message(objective: str, context: dict, k: int, data_summary: dict) -> s
 class ClaudeProposer:
     name = "claude"
 
-    def __init__(self, settings: Settings, model: str | None = None, effort: str = "high", client=None) -> None:
+    def __init__(self, settings: Settings, model: str | None = None, effort: str = "high", client=None,
+                 llm: StructuredLLM | None = None) -> None:
         self.settings = settings
-        self.model = model or os.environ.get("AUTOTRADER_MODEL", DEFAULT_MODEL)
-        self.effort = effort
-        self._client = client
+        self.llm = llm or StructuredLLM(model, effort, client)
+        self.model = self.llm.model
         self.last_analysis: str = ""
         self.last_invalid: list[str] = []
-        self.last_usage: dict = {}
-
-    def _get_client(self):
-        if self._client is None:
-            import anthropic
-
-            self._client = anthropic.Anthropic()
-        return self._client
-
-    def _request(self, objective: str, context: dict, k: int, data_summary: dict):
-        client = self._get_client()
-        params = dict(
-            model=self.model,
-            max_tokens=32000,
-            system=[{"type": "text", "text": system_prompt(self.settings), "cache_control": {"type": "ephemeral"}}],
-            messages=[{"role": "user", "content": user_message(objective, context, k, data_summary)}],
-            output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": api_schema()}},
-        )
-        # Streaming keeps long thinking turns from hitting the HTTP timeout.
-        if self.model in _FALLBACK_MODELS:
-            # If a safety classifier declines the request, the API re-runs it on a fallback model.
-            stream = client.beta.messages.stream(betas=[_FALLBACK_BETA], fallbacks="default", **params)
-        else:
-            stream = client.messages.stream(**params)
-        with stream as events:
-            return events.get_final_message()
 
     def propose(self, objective: str, context: dict, k: int, data_summary: dict) -> list[StrategySpec]:
-        import anthropic
-
         try:
-            message = self._request(objective, context, k, data_summary)
-        except anthropic.AuthenticationError as error:
-            raise ProposerError("Anthropic credentials were rejected; check ANTHROPIC_API_KEY") from error
-        except anthropic.RateLimitError as error:
-            raise ProposerError("Anthropic rate limit reached; try again later") from error
-        except anthropic.APIStatusError as error:
-            raise ProposerError(f"Anthropic API error {error.status_code}: {error.message}") from error
-        except anthropic.APIConnectionError as error:
-            raise ProposerError("could not reach the Anthropic API") from error
-        except anthropic.AnthropicError as error:  # missing credentials and other client-side failures
-            raise ProposerError(f"Anthropic client error: {error}") from error
+            payload = self.llm.ask_json(
+                system_prompt(self.settings), user_message(objective, context, k, data_summary),
+                api_schema(), label="strategy researcher",
+            )
+        except LLMError as error:
+            raise ProposerError(str(error)) from error
+        return self.parse(payload, k)
 
-        if message.stop_reason == "refusal":
-            raise ProposerError("the model declined this request")
-        if message.stop_reason == "max_tokens":
-            raise ProposerError("the model ran out of output tokens before finishing")
-        usage = getattr(message, "usage", None)
-        self.last_usage = {
-            "model": getattr(message, "model", self.model),
-            "input_tokens": getattr(usage, "input_tokens", None),
-            "output_tokens": getattr(usage, "output_tokens", None),
-        }
-        text = next((block.text for block in message.content if block.type == "text"), None)
-        if not text:
-            raise ProposerError("the model returned no text")
-        return self.parse(text, k)
-
-    def parse(self, text: str, k: int) -> list[StrategySpec]:
+    def parse(self, payload: dict, k: int) -> list[StrategySpec]:
         """Validate each proposal on its own, so one bad spec does not sink the batch."""
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError as error:
-            raise ProposerError(f"the model returned invalid JSON: {error}") from error
-        if not isinstance(payload, dict) or not isinstance(payload.get("proposals"), list):
+        if not isinstance(payload.get("proposals"), list):
             raise ProposerError("the model's response has no list of proposals")
         self.last_analysis = str(payload.get("analysis", ""))
         self.last_invalid = []
