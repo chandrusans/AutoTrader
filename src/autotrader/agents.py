@@ -590,7 +590,13 @@ test. Do not tune parameters or add filters the hypothesis does not call for: yo
 exactly, not improving it. Every choice the hypothesis left open (which hours, which stop, which side, what \
 'high volatility' means) goes in 'assumptions' as one plain sentence each, so the person can see what was \
 decided on their behalf. Use the symbol and timeframe you are given. Give each strategy a short distinct name \
-and repeat the hypothesis in its hypothesis field."""
+and repeat the hypothesis in its hypothesis field.
+
+# Risk limits
+
+The request's 'risk_limits' are the desk's hard limits. A strategy whose risk_per_trade, max_leverage or \
+max_trades_per_day exceeds one of them is rejected before it is ever tested, so set all three at or inside the \
+limits. If the hypothesis asks for more than a limit allows, use the limit and say so in 'assumptions'."""
 
 
 FORMALIZER = Agent("Strategy Researcher", formalizer_prompt(), Formalization)

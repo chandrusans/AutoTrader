@@ -223,12 +223,15 @@ def _slug(text: str) -> str:
 
 
 def _formalize(hypothesis: str, symbol: str, timeframe: str, family: str | None, llm: StructuredLLM | None,
-               log: Callable[[str], None]) -> tuple[list[RuleSpec], list[str], list[str], str]:
+               log: Callable[[str], None], limits=None) -> tuple[list[RuleSpec], list[str], list[str], str]:
     """Stage 2. Returns the specs, the assumptions, any proposals discarded as invalid, and who wrote them."""
     by_rules = lambda: (*formalize_by_rules(hypothesis, symbol, timeframe, family), [], "rules")
     if llm is None:
         return by_rules()
     payload = {"hypothesis": hypothesis, "symbol": symbol, "timeframe": timeframe, "family": family or "choose the family the hypothesis implies"}
+    if limits is not None:                                    # without these the model picks sizes the risk check then rejects
+        payload["risk_limits"] = {"max_risk_per_trade": limits.max_risk_per_trade, "max_leverage": limits.max_leverage,
+                                  "max_trades_per_day": limits.max_trades_per_day}
     try:
         answer = llm.ask_json(roles.FORMALIZER.system, json.dumps(payload, indent=1), to_api_schema(roles.Formalization), label="strategy researcher")
     except LLMError as error:
@@ -267,7 +270,7 @@ def develop(hypothesis: str, symbol: str, timeframe: str, store: BarStore, catal
     log(f"   data: {symbol} {timeframe}, {described['days']} training days to {described['last_day']} (quality {entry['verdict'].upper()}); {described['holdout_days']} days held back")
 
     log("02 Formal strategy rules")
-    specs, assumptions, invalid, credits["Strategy Researcher"] = _formalize(hypothesis, symbol, timeframe, family, llm, log)
+    specs, assumptions, invalid, credits["Strategy Researcher"] = _formalize(hypothesis, symbol, timeframe, family, llm, log, limits)
     for problem in invalid:
         log(f"   discarded invalid rules: {problem}")
     for assumption in assumptions:

@@ -463,6 +463,9 @@ def test_claude_writes_and_reviews_the_rules(desk, tmp_path, monkeypatch):
     reviewer_prompt = client.calls[1][1]["messages"][0]["content"]
     assert '"automated_checks"' in reviewer_prompt and "no_look_ahead" in reviewer_prompt
     assert "four families" in client.calls[0][1]["system"][0]["text"] and "move_atr" in client.calls[0][1]["system"][0]["text"]
+    request = json.loads(client.calls[0][1]["messages"][0]["content"])           # the researcher is told the limits it must stay inside
+    assert request["risk_limits"] == {"max_risk_per_trade": 0.01, "max_leverage": 1.0, "max_trades_per_day": 5}
+    assert "risk_limits" in client.calls[0][1]["system"][0]["text"]
 
 
 def test_an_unfaithful_review_blocks_the_strategy_and_failures_fall_back(desk, tmp_path, monkeypatch):
