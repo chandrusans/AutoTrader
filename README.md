@@ -164,6 +164,130 @@ The engine is this project's own: the event-driven trade logic each strategy was
 and accounting on top. vectorbt and LEAN are not used. Their fill rules differ from the reviewed ones, so their
 numbers would not reconcile with the strategy code, and LEAN needs its own runtime.
 
+## The improvement loop
+
+`autotrader improve` closes the loop for rule strategies: it learns from a strategy's results and uses what it
+finds to design the next experiment.
+
+```bash
+.venv/bin/autotrader improve 5 --iterations 3 --per-iteration 3
+```
+
+| Step | What happens |
+| --- | --- |
+| 01 Research | Each new version starts from one discovery in the results and one hypothesis about what to change |
+| 02 Develop | The modified rules are reviewed and compiled like any strategy |
+| 03 Test | A fresh backtest on the training days |
+| 04 Evaluate | Gates, weak periods and parameter nudges; the result is compared with the version it came from and recorded as a lesson |
+| 05 Improve | The best version so far becomes the starting point for the next round |
+| 06 Revalidate | The best version that passes every in-sample gate is tested once on unseen data |
+
+The loop can change five things: entry conditions (a confirmation such as ADX or recent momentum), exit logic
+(no target, trailing stop), parameters (only when nudges in one direction help and the other hurt), market
+filters (volatility regime, direction, session hours, trend) and risk settings (stop distance). Each proposal
+changes one thing, so its comparison with the parent means something.
+
+A filter chosen because the strategy lost there in-sample will look better in-sample whether or not it is real.
+Three rules keep the loop from fooling itself:
+
+- **Every version raises the bar.** The significance hurdle is set by the number of strategies ever tried on
+  that market, so improving by trial and error makes passing harder, not easier.
+- **One look at unseen data per line.** A strategy and everything derived from it get a single revalidation,
+  on the best in-sample candidate. Pass or fail, that line is not improved against that data again.
+- **Unseen results must stand on their own.** Revalidation needs at least 30 unseen trades, positive
+  expectancy that is significant by itself (t of 1.645 or more), a profit factor of at least 1, and at least 40%
+  of the in-sample expectancy.
+
+Lessons persist (`autotrader lessons --verbose`). A change that did not help is not repeated on a descendant,
+rules already on file are reused rather than duplicated, and the loop stops when it runs out of ideas. With
+Claude as the researcher, the lessons and the evaluation are what it reads before proposing the next version.
+
+## From research to live trading, with control
+
+A rule strategy must earn its place in production one stage at a time. Each stage's evidence is stored, a
+failed stage stops the strategy there, and nothing later can be started early.
+
+| Stage | What it takes to pass | Command |
+| --- | --- | --- |
+| 01 Backtest | Every in-sample gate on the training days | `autotrader deploy check ID` |
+| 02 Out-of-sample | The line's one look at unseen data | (same command) |
+| 03 Walk-forward | At each step the best nearby setting is fitted on the past and traded on the next period; most periods profitable, and at least 40% of what fitting promised | (same command) |
+| 04 Monte Carlo | Profitable in the worst 5% of resampled histories, drawdown within 20%, survives missed trades and extra slippage, and beats 90% of random-entry versions with the same exits | (same command) |
+| 05 Paper trading | 20 business days and 20 trades of simulated execution on data arriving after the start, without being paused for cause | `deploy paper ID --by NAME`, then `deploy step` after each `data update` |
+| 06 Human approval | A named person approves these exact rules with the evidence listed | `deploy approve ID --by NAME` |
+| 07 Live execution | Approval, the kill switch off, and an installed live broker adapter | `deploy live ID --by NAME --broker NAME` |
+
+**Nothing in this repository can place a real-money order.** There are two paper brokers: the built-in
+simulation, and an OANDA practice account (real orders, virtual money). Neither is a live broker, so asking to
+go live reports that no live adapter is installed. A live adapter is a separate, deliberate step.
+
+### Paper trading on an OANDA practice account
+
+Stage 05 can send its orders to your OANDA practice account, so fills, spreads and rejections are the broker's
+rather than assumed.
+
+1. Open a practice account at OANDA and create a personal access token for it.
+2. Put `OANDA_API_TOKEN` and `OANDA_ACCOUNT_ID` in `.env` (see `.env.example`). The account should be in USD or
+   EUR to trade EURUSD.
+3. Check the connection. This only reads; it places no orders:
+
+```bash
+.venv/bin/autotrader deploy broker
+```
+
+4. Start a deployment for a strategy that has passed stages 01 to 04:
+
+```bash
+.venv/bin/autotrader deploy paper 1 --by "Your Name" --broker oanda_practice
+```
+
+5. Run `autotrader deploy step` just after each bar closes. For 15-minute bars, a schedule at minutes 1, 16, 31
+   and 46 works; a signal more than a quarter of a bar old is not sent.
+
+How it behaves:
+
+- **Practice only.** The adapter's host is fixed to OANDA's practice server, and a live-account token does not
+  authenticate there.
+- **The account is made to match the strategy.** Each step works out the strategy's position on stored bars
+  topped up with OANDA's latest completed candles. A position the strategy no longer holds is closed; a new one
+  is opened only on an entry signal from the bar that has just closed, with its stop and target attached.
+- **One order per bar and action.** Stepping twice sends nothing twice. A failed order is recorded and not
+  retried for that bar.
+- **Risk controls apply.** The kill switch stops every order; a paused deployment opens nothing but may still
+  close; an entry over the leverage limit is not sent.
+- **Two records.** The performance ledger, gates and monitoring stay on the simulated trades, so stage 05 means
+  the same thing on either broker. `deploy log` and `deploy monitor` add the practice orders, failures and
+  entry slippage; OANDA's own statement is the record of actual fills.
+
+Trailing-stop strategies are not supported on the practice account yet.
+
+Approval is tied to the exact rules approved. A changed strategy is a different strategy and starts again at
+stage 01. Replaying history with `deploy paper --from-day` is logged for inspection but does not count toward
+stage 05, because a replay is another backtest.
+
+### Monitoring
+
+`autotrader deploy monitor` reads the execution log (fills, slippage, cost), performance (return, drawdown,
+expectancy against validation) and exposure (position size, leverage, concentration), and reports:
+
+- **Alerts** when a threshold is breached: expectancy two standard errors short, win rate down, drawdown at
+  the level only 5% of resampled histories reached, costs 50% over the assumption, a position over the limit.
+- **Market regime changes**: the volatility mix differs from validation, or the market is now in a condition
+  the strategy lost in.
+- **System health**: stale or failing market data, the kill switch, signals not taken.
+
+Risk limits act on their own: a 2% loss in a day or a 10% drawdown pauses the deployment. A paused deployment
+takes no new trades, and signals missed while paused are never taken late.
+
+### When performance deteriorates
+
+If expectancy falls three standard errors short of validation, or drawdown goes beyond what validation
+allowed, the deployment is paused and the cause is diagnosed: a market change, execution costs, parameter
+decay (a nearby setting did better since deployment), or nothing nameable, which is itself evidence the
+backtest overstated the edge. A research ticket and a lesson are written, so `autotrader improve` starts from
+what went wrong. The strategy's paper stage no longer counts as passed, and any new version must go through
+every stage again, including a new approval.
+
 ## Quick start
 
 ```bash
@@ -188,7 +312,9 @@ To try everything offline with generated data, add `--provider synthetic` to the
 | Ask about a market | `autotrader study EURUSD --question "..."` |
 | Turn an idea into a strategy | `autotrader develop EURUSD --hypothesis "..."`, then `strategies`, `strategies 1`, `strategies 1 --code` |
 | Backtest and rank strategies | `autotrader backtest 1 2 3` (add `--vary` to test variations; no ids means every reviewed strategy) |
-| Research | `autotrader research --objective "..." --iterations 3 --per-iteration 6` |
+| Improve a strategy from its results | `autotrader improve 5 --iterations 3`, then `autotrader lessons --verbose` |
+| Take a rule strategy toward production | `autotrader deploy check 1`, `deploy paper 1 --by NAME`, `deploy step`, `deploy monitor`, `deploy approve 1 --by NAME`, `deploy status 1`, `deploy log 1` |
+| Research (daily portfolio specs) | `autotrader research --objective "..." --iterations 3 --per-iteration 6` |
 | Read the run's report | `autotrader report` (or `autotrader report 2` for run 2) |
 | See what passed | `autotrader leaderboard` (add `--all` for rejections) |
 | Read one strategy | `autotrader show 37` |
@@ -250,8 +376,22 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
 - The backtest treats positions as rebalanced to target weight daily and ignores weight drift, so turnover is
   slightly understated. The paper ledger holds real share counts and skips trades under 0.5% of equity.
 - After a drawdown halt, the backtest goes flat from the next day without modelling the overnight gap.
-- Rule strategies are backtested on the training days only. Out-of-sample validation on the held-back days is
-  not built for them yet, and paper trading still runs only the daily, long-only portfolio specs.
+- There is no live broker adapter. Stage 07 refuses both paper brokers by design, and no real-money order can
+  be sent from this code.
+- The OANDA adapter has only been run against a stand-in for OANDA's API, built from their documentation. Its
+  first run against a real practice account is its first real test: start with `deploy broker`.
+- On the practice account the strategy's position and the account's can drift apart (a stop hit at the broker
+  but not in the bars, or an entry that was not sent). The step reports this; it does not chase a missed entry.
+- Paper fills are the strategy's own simulated trades with assumed costs added. They do not model partial
+  fills, requotes, or a spread that widens at the open, so paper results flatter real execution.
+- A paused deployment lets a trade that is already open run to its own exit; it does not flatten at once.
+- After a deployment degrades, its line has already used its one look at unseen data. Improved versions can
+  be developed and backtested, but they cannot be revalidated until there is new unseen data; that reopening
+  is not automated yet.
+- The daily portfolio specs and the rule strategies have separate paper-trading and approval commands
+  (`paper`, `approve`, `monitor` for the first; `deploy ...` for the second).
+- The rule-based improver stacks filters readily, which shrinks the trade count fast. The rising significance
+  bar catches this, but it means the stand-in rarely produces a candidate from a strategy with no edge.
 - Rule-strategy equity moves when a trade closes, so drawdown is the closed-trade drawdown and understates
   losses that were open in between.
 - In a rule strategy, a bar whose range covers both stop and target is counted as a stop, positions are sized
@@ -285,6 +425,11 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
 | `rule_runtime.py`, `rule_engine.py` | Indicators and trade logic; running a rule spec and compiling it to Python |
 | `review.py`, `develop.py` | Code review and tests; the six-stage hypothesis-to-strategy pipeline |
 | `rule_backtest.py`, `experiments.py` | Backtest with costs and key metrics; variations, ranking, weak periods, overfitting checks |
+| `improve.py` | The improvement loop: discoveries, new versions, lessons, one look at unseen data |
+| `robustness.py` | Walk-forward and Monte Carlo stages |
+| `deployment.py` | The seven-stage pipeline, paper trading, execution log, approval gate, broker boundary |
+| `oanda.py` | OANDA practice-account adapter: account, prices, candles, market orders with stop and target, closing a position |
+| `rule_monitor.py` | Monitoring: alerts, regime changes, system health, degradation diagnosis |
 | `studies.py`, `study_desk.py` | Market studies and the investigation report |
 | `data.py` | Daily universe for the strategy desk: providers, parquet cache |
 | `spec.py`, `indicators.py`, `signals.py` | Strategy engine: the spec, indicators, target weights |
@@ -314,6 +459,9 @@ The suite runs offline on generated data. It checks, among other things, that no
 ahead, that cleaning catches every planted data fault and leaves good data alone, that studies find nothing in
 noise and do find a planted effect, that stops, targets and time exits fill at the right prices, that the review
 catches a strategy which peeks at future bars, that ranking puts a well-evidenced strategy above a higher-returning
-weak one, that nothing qualifies on noise while a planted edge does, that fills happen at the next open, that nothing is validated on random walks, that in-sample results
+weak one, that nothing qualifies on noise while a planted edge does, that an in-sample winner whose edge vanishes
+fails on unseen data and its line is then closed, that no stage can be skipped, that the kill switch and a pause
+block new trades without rewriting history, that going live is refused without approval and a live broker,
+that a deteriorating deployment is paused, diagnosed and sent back to research, that fills happen at the next open, that nothing is validated on random walks, that in-sample results
 do not change when holdout prices change, that no agent is ever sent a holdout number, that generated Python
 matches the engine, and that the approval gate cannot be skipped.

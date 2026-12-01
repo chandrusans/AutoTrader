@@ -712,8 +712,9 @@ def evaluation_by_rules(batch: dict) -> QuantEvaluation:
         folds = [f for f in r.get("folds", []) if f is not None]
         if folds and (r["metrics"].get("expectancy_bps") or 0) > 0 and sum(f > 0 for f in folds) <= len(folds) // 2:
             overfitting.append(f"#{r['id']} {r['name']} made its money in {sum(f > 0 for f in folds)} of {len(folds)} stretches of the history.")
-    if len(rows) > 1:
-        overfitting.append(f"{len(rows)} strategies were compared, so the bar for significance was raised to t = {batch['t_hurdle']:.2f}; "
+    tried = batch.get("strategies_compared", len(rows))
+    if tried > 1:
+        overfitting.append(f"{tried} strategies have been tried on this market, so the bar for significance was raised to t = {batch['t_hurdle']:.2f}; "
                            "the best of several is expected to look good by chance.")
 
     families = sorted({r["family"] for r in rows})
@@ -745,3 +746,44 @@ def evaluation_by_rules(batch: dict) -> QuantEvaluation:
         experiments.append("Do not re-tune the strategies with positive expectancy to get them over the gates; test them unchanged on another instrument or period instead.")
     return QuantEvaluation(summary=summary, selection=selection, weaknesses=weaknesses[:6], overfitting=overfitting[:6],
                            next_experiments=list(dict.fromkeys(experiments))[:6])
+
+
+# ---- improving a strategy from its results -----------------------------------
+
+class ProposedImprovement(_Strict):
+    area: Literal["entry", "exit", "parameters", "market_filter", "risk"]
+    discovery: str
+    hypothesis: str
+    strategy: RuleSpec
+
+
+class ImprovementPlan(_Strict):
+    analysis: str
+    proposals: list[ProposedImprovement]
+
+
+def improver_prompt() -> str:
+    return formalizer_prompt().split("# How to formalise")[0] + """# Your task now: improve a strategy from its results
+
+You are given one strategy, its backtest evaluation on the training period (key metrics, the gates it passed \
+and failed, results split by volatility regime, session, trend, direction, year and exit reason, how it held \
+up in consecutive stretches, and what happened when each parameter was nudged), and the lessons from every \
+change already tried on this strategy's line.
+
+Propose new versions. Each proposal is one discovery, one hypothesis and one modified strategy:
+- 'discovery': a specific fact from the evaluation, with its numbers, that motivates the change.
+- 'hypothesis': what changing the rules should do and why, stated so that the backtest can refute it.
+- 'area': entry (alternative entry rules), exit (targets, trailing, time), parameters (a value moved toward a \
+range the nudges show is robust), market_filter (volatility, trend, session, direction) or risk (stop, \
+position limits).
+- 'strategy': the full modified rules. Change one thing from the strategy you were given, so the comparison \
+with it means something. Keep the symbol and timeframe.
+
+Every version tested raises the bar the whole line must clear, and a filter chosen because the strategy lost \
+there in-sample will look better in-sample whether or not it is real: only the unseen data settles it, and a \
+line gets one look. So prefer few changes with a reason behind them over many guesses, do not repeat a change \
+the lessons show already failed, and do not chase a parameter value that only works at one setting. If the \
+evaluation shows no edge anywhere to build on, return no proposals and say so in 'analysis'."""
+
+
+IMPROVER = Agent("Strategy Researcher", improver_prompt(), ImprovementPlan)

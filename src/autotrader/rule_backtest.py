@@ -158,10 +158,22 @@ def measure(trades: pd.DataFrame, days: int, bars: int, step_minutes: int, costs
     }
 
 
-def backtest_rules(spec: RuleSpec, dataset: ResearchDataset, costs: FxCosts = FxCosts()) -> RuleBacktest:
-    """Run a strategy over a dataset window and score it net of costs."""
+def backtest_rules(spec: RuleSpec, dataset: ResearchDataset, costs: FxCosts = FxCosts(), from_day=None) -> RuleBacktest:
+    """Run a strategy over a dataset window and score it net of costs.
+
+    With ``from_day``, the strategy still runs over the whole window (so its
+    indicators are warmed up) but only trades opened on or after that London
+    day are scored: this is how unseen data is tested.
+    """
     bars = rt.prepare(dataset.bars)
-    trades = price_trades(run_rules(spec, bars), costs)
+    raw = run_rules(spec, bars)
+    days, n_bars = dataset.trading_days(), len(bars)
+    if from_day is not None:
+        opened = bars.loc[raw["entry_time"], "day"].to_numpy() >= pd.Timestamp(from_day) if len(raw) else np.array([], dtype=bool)
+        raw = raw[opened].reset_index(drop=True)
+        later = dataset.days.loc[pd.Timestamp(from_day):]
+        days, n_bars = int(((later["weekday"] < 5) & ~later["thin"]).sum()), int((bars["day"] >= pd.Timestamp(from_day)).sum())
+    trades = price_trades(raw, costs)
     if len(trades):
         at_entry = bars.loc[trades["entry_time"]]
         trades["day"] = at_entry["day"].to_numpy()
@@ -169,7 +181,7 @@ def backtest_rules(spec: RuleSpec, dataset: ResearchDataset, costs: FxCosts = Fx
         trades["session"] = at_entry["session"].to_numpy() if "session" in bars else "unknown"
         trades["trend"] = at_entry["trend"].to_numpy() if "trend" in bars else "unknown"
     step = int(bar_length(spec.timeframe).total_seconds() // 60)
-    return RuleBacktest(spec, trades, measure(trades, dataset.trading_days(), len(bars), step, costs), costs, dataset.trading_days(), len(bars))
+    return RuleBacktest(spec, trades, measure(trades, days, n_bars, step, costs), costs, days, n_bars)
 
 
 def reprice(result: RuleBacktest, costs: FxCosts) -> dict:

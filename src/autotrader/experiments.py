@@ -40,24 +40,43 @@ _NORMAL = NormalDist()
 
 # ---- 01 variations --------------------------------------------------------------
 
+def derive(base: RuleSpec, tag: str, **updates) -> RuleSpec | None:
+    """A copy of ``base`` with some fields replaced ('risk.stop' reaches into risk). None if the result is invalid or unchanged."""
+    payload = base.model_dump(mode="json")
+    for key, value in updates.items():
+        if key.startswith("risk."):
+            payload["risk"][key[5:]] = value
+        else:
+            payload[key] = value
+    root_name = base.name.split(" (")[0]
+    payload["name"] = f"{root_name} ({tag})"[:70]
+    try:
+        spec = RuleSpec.model_validate(payload)
+    except ValidationError:
+        return None
+    return spec if spec.spec_hash() != base.spec_hash() else None
+
+
+TREND_LONG = {"left": {"name": "ema", "window": 50, "value": 0.0}, "op": ">", "right": {"name": "ema", "window": 200, "value": 0.0}}
+TREND_SHORT = {**TREND_LONG, "op": "<"}
+
+
+def with_conditions(base: RuleSpec, long_condition: dict, short_condition: dict) -> dict:
+    """Entry lists with one more condition on each traded side."""
+    payload = base.model_dump(mode="json")
+    return {"long_entry": payload["long_entry"] + ([long_condition] if payload["long_entry"] else []),
+            "short_entry": payload["short_entry"] + ([short_condition] if payload["short_entry"] else [])}
+
+
 def variations(base: RuleSpec) -> list[tuple[str, str, RuleSpec]]:
     """Named changes to one strategy: (tag, what changed, new spec). Each alters a single thing."""
     out: list[tuple[str, str, RuleSpec]] = []
     payload = base.model_dump(mode="json")
 
     def add(tag: str, change: str, **updates) -> None:
-        candidate = json.loads(json.dumps(payload))
-        for key, value in updates.items():
-            if key.startswith("risk."):
-                candidate["risk"][key[5:]] = value
-            else:
-                candidate[key] = value
-        candidate["name"] = f"{base.name} ({tag})"[:70]
-        try:
-            spec = RuleSpec.model_validate(candidate)
-        except ValidationError:
-            return
-        if spec.spec_hash() != base.spec_hash():
+        spec = derive(base, tag, **updates)
+        if spec is not None:
+            spec = spec.model_copy(update={"name": f"{base.name} ({tag})"[:70]})
             out.append((tag, change, spec))
 
     if base.vol_regime == "any":
@@ -82,28 +101,24 @@ def variations(base: RuleSpec) -> list[tuple[str, str, RuleSpec]]:
 
     uses_ema = any(o.name == "ema" for o in base.operands())
     if not uses_ema and len(base.long_entry) < 5 and len(base.short_entry) < 5:
-        with_trend = {"left": {"name": "ema", "window": 50, "value": 0.0}, "op": ">", "right": {"name": "ema", "window": 200, "value": 0.0}}
-        against = {**with_trend, "op": "<"}
-        add("trend filter", "longs only when EMA 50 is above EMA 200, shorts only when below",
-            long_entry=payload["long_entry"] + ([with_trend] if payload["long_entry"] else []),
-            short_entry=payload["short_entry"] + ([against] if payload["short_entry"] else []))
+        add("trend filter", "longs only when EMA 50 is above EMA 200, shorts only when below", **with_conditions(base, TREND_LONG, TREND_SHORT))
     return out
 
 
 # ---- 04 parameter sensitivity ---------------------------------------------------
 
-def neighbours(spec: RuleSpec) -> list[tuple[str, RuleSpec]]:
-    """The same strategy with one number at a time moved about 20% either way."""
+def neighbour_moves(spec: RuleSpec) -> list[tuple[str, float, RuleSpec]]:
+    """The same strategy with one number at a time moved about 20% either way: (parameter, factor, spec)."""
     payload = spec.model_dump(mode="json")
-    found: list[tuple[str, RuleSpec]] = []
+    found: list[tuple[str, float, RuleSpec]] = []
 
-    def emit(label: str, mutated: dict) -> None:
+    def emit(label: str, factor: float, mutated: dict) -> None:
         try:
             neighbour = RuleSpec.model_validate(mutated)
         except ValidationError:
             return
         if neighbour.spec_hash() != spec.spec_hash():
-            found.append((label, neighbour))
+            found.append((label, factor, neighbour))
 
     def rewrite(node, match, change):
         if isinstance(node, dict):
@@ -120,37 +135,48 @@ def neighbours(spec: RuleSpec) -> list[tuple[str, RuleSpec]]:
         for factor in (0.8, 1.25):
             moved = max(2, int(round(window * factor)))
             changed = rewrite(conditions, lambda n: n["name"] == name and n["window"] == window, lambda n: {**n, "window": moved})
-            emit(f"{name}({window}) window", {**payload, **changed})
+            emit(f"{name}({window}) window", factor, {**payload, **changed})
     for value in sorted({o.value for o in spec.operands() if o.name == "const" and o.value != 0}):
         for factor in (0.85, 1.15):
             changed = rewrite(conditions, lambda n: n["name"] == "const" and n["value"] == value, lambda n: {**n, "value": round(n["value"] * factor, 6)})
-            emit(f"threshold {value:g}", {**payload, **changed})
+            emit(f"threshold {value:g}", factor, {**payload, **changed})
     for value in sorted({o.value for o in spec.operands() if o.name in BANDS}):
         for factor in (0.85, 1.15):
             changed = rewrite(conditions, lambda n: n["name"] in BANDS and n["value"] == value, lambda n: {**n, "value": round(n["value"] * factor, 6)})
-            emit("band width", {**payload, **changed})
+            emit("band width", factor, {**payload, **changed})
 
     risk = payload["risk"]
     for factor in (0.8, 1.25):
         if risk["stop"]["type"] in ("atr", "percent"):
-            emit("stop distance", {**payload, "risk": {**risk, "stop": {**risk["stop"], "value": round(risk["stop"]["value"] * factor, 6)}}})
+            emit("stop distance", factor, {**payload, "risk": {**risk, "stop": {**risk["stop"], "value": round(risk["stop"]["value"] * factor, 6)}}})
         if risk.get("target"):
-            emit("target distance", {**payload, "risk": {**risk, "target": {**risk["target"], "value": round(risk["target"]["value"] * factor, 6)}}})
+            emit("target distance", factor, {**payload, "risk": {**risk, "target": {**risk["target"], "value": round(risk["target"]["value"] * factor, 6)}}})
         if risk.get("trail_atr") is not None:
-            emit("trailing distance", {**payload, "risk": {**risk, "trail_atr": round(risk["trail_atr"] * factor, 6)}})
+            emit("trailing distance", factor, {**payload, "risk": {**risk, "trail_atr": round(risk["trail_atr"] * factor, 6)}})
         if risk.get("max_bars"):
-            emit("bar limit", {**payload, "risk": {**risk, "max_bars": max(1, int(round(risk["max_bars"] * factor)))}})
+            emit("bar limit", factor, {**payload, "risk": {**risk, "max_bars": max(1, int(round(risk["max_bars"] * factor)))}})
     return found
 
 
-def sensitivity(spec: RuleSpec, base: RuleBacktest, dataset: ResearchDataset, costs: FxCosts) -> dict:
-    """How the result moves when each parameter is nudged. A real edge survives small changes."""
-    base_value = base.metrics.get("expectancy_bps") or 0.0
+def neighbours(spec: RuleSpec) -> list[tuple[str, RuleSpec]]:
+    return [(label, neighbour) for label, _, neighbour in neighbour_moves(spec)]
+
+
+def neighbour_results(spec: RuleSpec, dataset: ResearchDataset, costs: FxCosts) -> list[dict]:
+    """Each nudged setting with the expectancy it produced."""
     rows = []
-    for label, neighbour in neighbours(spec):
+    for label, factor, neighbour in neighbour_moves(spec):
         value = backtest_rules(neighbour, dataset, costs).metrics.get("expectancy_bps")
         if value is not None:
-            rows.append((label, float(value)))
+            rows.append({"parameter": label, "factor": factor, "spec": neighbour, "expectancy_bps": float(value)})
+    return rows
+
+
+def sensitivity(spec: RuleSpec, base: RuleBacktest, dataset: ResearchDataset, costs: FxCosts, results: list[dict] | None = None) -> dict:
+    """How the result moves when each parameter is nudged. A real edge survives small changes."""
+    base_value = base.metrics.get("expectancy_bps") or 0.0
+    results = neighbour_results(spec, dataset, costs) if results is None else results
+    rows = [(r["parameter"], r["expectancy_bps"]) for r in results]
     if not rows:
         return {"neighbours": 0, "note": "no tunable parameters"}
     values = np.array([v for _, v in rows])
@@ -194,6 +220,7 @@ class Candidate:
     folds: list = field(default_factory=list)
     stressed_expectancy: float | None = None
     sensitivity: dict | None = None
+    nudged: list[dict] = field(default_factory=list)   # each nearby setting and its expectancy, kept for the improver
     gates: list[dict] = field(default_factory=list)
     score: float = 0.0
     rank: int = 0
@@ -257,7 +284,8 @@ def rank_candidates(candidates: list[Candidate]) -> list[Candidate]:
     ]
     for position, candidate in enumerate(candidates):
         candidate.score = round(float(np.mean([column[position] for column in columns])), 3)
-    ordered = sorted(candidates, key=lambda c: (c.verdict == "candidate", sum(g["passed"] for g in c.gates), c.score), reverse=True)
+    # Ties go to the older strategy: a change that altered nothing must not displace what it was derived from.
+    ordered = sorted(candidates, key=lambda c: (c.verdict == "candidate", sum(g["passed"] for g in c.gates), c.score, -(c.strategy_id or 0)), reverse=True)
     for position, candidate in enumerate(ordered, 1):
         candidate.rank = position
     return ordered
@@ -276,6 +304,7 @@ class ExperimentResult:
     dataset: dict
     dropped: list[str] = field(default_factory=list)
     credits: dict[str, str] = field(default_factory=dict)
+    compared: int = 0                    # strategies ever tried on this market, which sets the luck hurdle
     report_path: Path | None = None
 
     def selected(self) -> list[Candidate]:
@@ -291,6 +320,70 @@ def _evaluate(candidate: Candidate, dataset: ResearchDataset, costs: FxCosts, cf
     candidate.stressed_expectancy = reprice(candidate.backtest, costs.scaled(cfg.cost_stress_multiple)).get("expectancy_bps") if len(trades) else None
 
 
+def review_variant(spec: RuleSpec, bars, settings: Settings) -> tuple[ReviewReport, list[str]]:
+    """The mechanical review (risk limits, code, behaviour) for a strategy derived from another. Returns the report and reasons to drop it."""
+    review = ReviewReport(risk=check_risk_conditions(spec, settings.rule_limits))
+    source = render_rules(spec)
+    review.code = review_code(source)
+    review.behaviour, trades = check_strategy(spec, source, bars, settings.rule_limits)
+    review.trades = int(len(trades))
+    review.exit_reasons = {k: int(v) for k, v in trades["exit_reason"].value_counts().items()} if len(trades) else {}
+    review.logic_by, review.logic_notes = "not run", "Derived from another strategy for comparison; it does not claim to restate the original hypothesis."
+    problems = [f"{c.name}: {c.detail}" for c in review.all_checks() if c.status == "fail" and c.name != "activity"]
+    if len(trades) == 0:
+        problems.append("took no trades")
+    return review, problems
+
+
+def assess(candidates: list[Candidate], dataset: ResearchDataset, costs: FxCosts, cfg: EvaluationConfig, compared: int,
+           log: Callable[[str], None] | None = None) -> tuple[list[Candidate], float]:
+    """Diagnose, gate and rank a set of backtested strategies. ``compared`` sets the luck hurdle."""
+    for candidate in candidates:
+        if not candidate.split and candidate.metrics["trades"] > 0:
+            _evaluate(candidate, dataset, costs, cfg)
+    hurdle = significance_hurdle(compared, cfg)
+    for candidate in candidates:
+        apply_gates(candidate, hurdle, cfg)
+    provisional = rank_candidates(candidates)
+    examine = {id(c) for c in provisional[:3]} | {id(c) for c in candidates if (c.metrics.get("expectancy_bps") or 0) > 0}
+    for candidate in candidates:
+        if id(candidate) in examine and candidate.metrics["trades"] > 0 and candidate.sensitivity is None:
+            candidate.nudged = neighbour_results(candidate.spec, dataset, costs)
+            candidate.sensitivity = sensitivity(candidate.spec, candidate.backtest, dataset, costs, candidate.nudged)
+            sens = candidate.sensitivity
+            if log and sens.get("neighbours"):
+                log(f"   #{candidate.strategy_id} {candidate.spec.name}: {sens['neighbours']} nearby settings, expectancy {sens['worst_expectancy_bps']:+.2f} to "
+                    f"{sens['best_expectancy_bps']:+.2f} bps (base {sens['base_expectancy_bps']:+.2f}); most sensitive to {sens['most_sensitive']}")
+        apply_gates(candidate, hurdle, cfg)
+    return rank_candidates(candidates), hurdle
+
+
+def record_standing(book: StrategyBook, ranked: list[Candidate]) -> None:
+    for candidate in ranked:
+        if candidate.strategy_id is not None:
+            book.set_status(candidate.strategy_id, "candidate" if candidate.verdict == "candidate" else "no_edge",
+                            {"rank": candidate.rank, "of": len(ranked), "verdict": candidate.verdict, "metrics": candidate.metrics, "gates": candidate.gates})
+
+
+def log_ranking(ranked: list[Candidate], log: Callable[[str], None]) -> None:
+    for candidate in ranked:
+        m = candidate.metrics
+        failed = [g["name"] for g in candidate.gates if not g["passed"]]
+        log(f"   {candidate.rank}. #{candidate.strategy_id} {candidate.spec.name[:62]:<62} net {m['net_return']:+7.2%}  PF {m['profit_factor'] if m['profit_factor'] is not None else '-':<5}  "
+            f"DD {m['max_drawdown']:6.2%}  exp {(m['expectancy_bps'] or 0):+6.2f} bps  n {m['trades']:<5} "
+            + ("CANDIDATE" if not failed else "fails " + ", ".join(failed)))
+
+
+def load_market(symbol: str, timeframe: str, store: BarStore, catalog: Catalog, settings: Settings) -> tuple[ResearchDataset, ResearchDataset, ResearchDataset, dict]:
+    """The validated dataset, its training part, its held-back part, and a description."""
+    bars, entry = load_validated(symbol, store, catalog)
+    dataset = build_dataset(bars, symbol, timeframe)
+    train, holdout = dataset.split(settings.validation.holdout_fraction)
+    described = {**train.describe(), "holdout_days": holdout.trading_days(), "holdout_first_day": str(holdout.days.index[0].date()),
+                 "source": entry["source"], "quality": entry["verdict"]}
+    return dataset, train, holdout, described
+
+
 def run_experiments(ids: list[int], vary: bool, store: BarStore, catalog: Catalog, book: StrategyBook, settings: Settings,
                     costs: FxCosts = FxCosts(), llm: StructuredLLM | None = None, log: Callable[[str], None] = print) -> ExperimentResult:
     cfg = settings.evaluation
@@ -303,9 +396,7 @@ def run_experiments(ids: list[int], vary: bool, store: BarStore, catalog: Catalo
         raise ValueError("strategies in one comparison must share a symbol and timeframe; run the others separately")
     symbol, timeframe = markets.pop()
 
-    bars, entry = load_validated(symbol, store, catalog)
-    train, holdout = build_dataset(bars, symbol, timeframe).split(settings.validation.holdout_fraction)
-    described = {**train.describe(), "holdout_days": holdout.trading_days(), "source": entry["source"], "quality": entry["verdict"]}
+    _, train, _, described = load_market(symbol, timeframe, store, catalog, settings)
     log(f"Backtesting on {symbol} {timeframe}: {described['days']} training days to {described['last_day']}; {described['holdout_days']} later days untouched")
     log(f"Costs: {costs.round_trip_bps:g} bps a round trip (spread {costs.spread_bps:g}, commission {2 * costs.commission_bps_per_side:g}, slippage {2 * costs.slippage_bps_per_side:g})")
 
@@ -319,47 +410,24 @@ def run_experiments(ids: list[int], vary: bool, store: BarStore, catalog: Catalo
                 if spec.spec_hash() in seen:
                     continue
                 seen.add(spec.spec_hash())
-                review = ReviewReport(risk=check_risk_conditions(spec, settings.rule_limits))
-                source = render_rules(spec)
-                review.code = review_code(source)
-                review.behaviour, trades = check_strategy(spec, source, train.bars, settings.rule_limits)
-                review.trades, review.logic_by, review.logic_notes = int(len(trades)), "not run", "A variation for comparison; it does not claim to restate the original hypothesis."
-                hard = [c for c in review.all_checks() if c.status == "fail" and c.name != "activity"]
-                if hard or len(trades) == 0:
-                    dropped.append(f"{spec.name}: " + ("; ".join(f"{c.name}: {c.detail}" for c in hard) or "took no trades"))
+                review, problems = review_variant(spec, train.bars, settings)
+                if problems:
+                    dropped.append(f"{spec.name}: " + "; ".join(problems))
                     log(f"   dropped {spec.name}: failed review")
                     continue
                 strategy_id = book.save(spec, base["hypothesis"], "backtest_ready", review, [f"Variation of #{base['id']} {base['name']}: {change}."])
+                if book.get(strategy_id)["root_id"] is None and strategy_id != base["id"]:
+                    book.set_lineage(strategy_id, base["id"], book.root_of(base["id"]), {"area": "variation", "tag": tag, "discovery": "", "hypothesis": change})
                 candidates.append(Candidate(spec, strategy_id, change, base["id"], backtest_rules(spec, train, costs)))
                 log(f"   #{strategy_id} {tag}: {change}")
 
-    for candidate in candidates:
-        _evaluate(candidate, train, costs, cfg)
-    hurdle = significance_hurdle(len(candidates), cfg)
-
     log("\n04 Detect possible overfitting")
-    for candidate in candidates:
-        apply_gates(candidate, hurdle, cfg)
-    provisional = rank_candidates(candidates)
-    examine = {id(c) for c in provisional[:3]} | {id(c) for c in candidates if (c.metrics.get("expectancy_bps") or 0) > 0}
-    for candidate in candidates:
-        if id(candidate) in examine and candidate.metrics["trades"] > 0:
-            candidate.sensitivity = sensitivity(candidate.spec, candidate.backtest, train, costs)
-            sens = candidate.sensitivity
-            if sens.get("neighbours"):
-                log(f"   #{candidate.strategy_id} {candidate.spec.name}: {sens['neighbours']} nearby settings, expectancy {sens['worst_expectancy_bps']:+.2f} to "
-                    f"{sens['best_expectancy_bps']:+.2f} bps (base {sens['base_expectancy_bps']:+.2f}); most sensitive to {sens['most_sensitive']}")
-        apply_gates(candidate, hurdle, cfg)
-    log(f"   luck hurdle for {len(candidates)} strategies compared at once: t = {hurdle:.2f}")
+    compared = len(book.evaluated_ids(symbol, timeframe) | {c.strategy_id for c in candidates})      # everything ever tried on this market
+    ranked, hurdle = assess(candidates, train, costs, cfg, compared, log)
+    log(f"   luck hurdle: {compared} strategies have now been tried on this market, so t = {hurdle:.2f} is needed")
 
     log("\n02 Rank candidates on multiple metrics")
-    ranked = rank_candidates(candidates)
-    for candidate in ranked:
-        m = candidate.metrics
-        failed = [g["name"] for g in candidate.gates if not g["passed"]]
-        log(f"   {candidate.rank}. #{candidate.strategy_id} {candidate.spec.name[:62]:<62} net {m['net_return']:+7.2%}  PF {m['profit_factor'] if m['profit_factor'] is not None else '-':<5}  "
-            f"DD {m['max_drawdown']:6.2%}  exp {(m['expectancy_bps'] or 0):+6.2f} bps  n {m['trades']:<5} "
-            + ("CANDIDATE" if not failed else "fails " + ", ".join(failed)))
+    log_ranking(ranked, log)
 
     log("\n03 Identify weak performance periods")
     for candidate in ranked[:3]:
@@ -372,7 +440,7 @@ def run_experiments(ids: list[int], vary: bool, store: BarStore, catalog: Catalo
 
     log("\n05 Recommend the next research experiments")
     batch = {"symbol": symbol, "timeframe": timeframe, "training_days": described["days"], "round_trip_cost_bps": costs.round_trip_bps,
-             "t_hurdle": round(hurdle, 2), "strategies_compared": len(ranked), "gate_thresholds": settings.to_dict()["evaluation"],
+             "t_hurdle": round(hurdle, 2), "strategies_compared": compared, "gate_thresholds": settings.to_dict()["evaluation"],
              "strategies": [c.row() for c in ranked]}
     credits = {"Backtest Engine": "event-driven rule runtime with costs"}
     evaluation, credits["Quant Analyst"] = roles.QUANT_EVALUATOR.run(llm, batch, lambda: roles.evaluation_by_rules(batch), log)
@@ -380,11 +448,8 @@ def run_experiments(ids: list[int], vary: bool, store: BarStore, catalog: Catalo
     for item in evaluation.next_experiments:
         log(f"   - {item}")
 
-    for candidate in ranked:
-        if candidate.strategy_id is not None:
-            book.set_status(candidate.strategy_id, "candidate" if candidate.verdict == "candidate" else "no_edge",
-                            {"rank": candidate.rank, "of": len(ranked), "verdict": candidate.verdict, "metrics": candidate.metrics, "gates": candidate.gates})
-    return ExperimentResult(symbol, timeframe, ranked, evaluation, costs, hurdle, described, dropped, credits)
+    record_standing(book, ranked)
+    return ExperimentResult(symbol, timeframe, ranked, evaluation, costs, hurdle, described, dropped, credits, compared=compared)
 
 
 # ---- the report -----------------------------------------------------------------
@@ -470,7 +535,7 @@ def render_experiment_report(result: ExperimentResult) -> str:
 
     lines += ["## 5. Overfitting checks", ""]
     lines += [f"- {item}" for item in evaluation.overfitting] or ["No signs of overfitting were found, which is not proof there is none."]
-    lines += ["", f"Luck hurdle: with {len(ranked)} strategies compared at once, a t-statistic of {result.hurdle:.2f} is needed before the best one can be told from chance.", ""]
+    lines += ["", f"Luck hurdle: {result.compared or len(ranked)} strategies have been tried on this market, so a t-statistic of {result.hurdle:.2f} is needed before the best one can be told from chance.", ""]
     examined = [c for c in ranked if c.sensitivity and c.sensitivity.get("neighbours")]
     if examined:
         lines += ["Parameter sensitivity (each parameter moved about 20% either way, one at a time):", "",

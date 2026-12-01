@@ -75,10 +75,10 @@ def signals(spec: RuleSpec, bars: pd.DataFrame) -> tuple[pd.Series, pd.Series, p
     return combine(spec.long_entry, True), combine(spec.short_entry, True), combine(spec.long_exit, False), combine(spec.short_exit, False)
 
 
-def run_rules(spec: RuleSpec, dataset: ResearchDataset | pd.DataFrame) -> pd.DataFrame:
-    """The trades this strategy takes on these bars. Gross of costs."""
+def run_rules(spec: RuleSpec, dataset: ResearchDataset | pd.DataFrame, state: dict | None = None) -> pd.DataFrame:
+    """The trades this strategy takes on these bars. Gross of costs. ``state`` receives the position after the last bar."""
     bars = rt.prepare(dataset.bars if isinstance(dataset, ResearchDataset) else dataset)
-    return rt.simulate(bars, *signals(spec, bars), spec.params())
+    return rt.simulate(bars, *signals(spec, bars), spec.params(), state)
 
 
 # ---- Coding Agent: the same strategy as a standalone Python module -----------

@@ -104,12 +104,58 @@ class EvaluationConfig:
 
 
 @dataclass(frozen=True)
+class RevalidationConfig:
+    """What a candidate must show on unseen data. One strategy, one look, so no allowance for multiple tries is needed."""
+
+    min_trades: int = 30
+    min_profit_factor: float = 1.0
+    max_drawdown: float = 0.15
+    min_t_stat: float = 1.645                # significant on its own at the 5% level, one-sided: luck passes one time in twenty
+    min_share_of_in_sample: float = 0.4      # out-of-sample expectancy as a share of in-sample
+    min_change_bps: float = 0.25             # smaller in-sample changes than this count as "no real change"
+
+
+@dataclass(frozen=True)
+class DeployConfig:
+    """What a strategy must show at each later stage, and the limits it trades under."""
+
+    # 03 walk-forward
+    wf_folds: int = 6                        # the first is for fitting only; the rest are tested in turn
+    wf_min_positive_folds: float = 0.6
+    wf_min_efficiency: float = 0.4           # out-of-sample expectancy as a share of what fitting promised
+    wf_min_train_trades: int = 50
+    # 04 Monte Carlo
+    mc_runs: int = 2000
+    mc_max_drawdown_p95: float = 0.20
+    mc_missed_trade_rate: float = 0.10
+    mc_extra_slippage_bps: float = 1.0
+    mc_random_entry_runs: int = 30
+    mc_min_random_percentile: float = 0.90
+    # 05 paper trading
+    paper_min_days: int = 20
+    paper_min_trades: int = 20
+    paper_counts_replay: bool = False        # replayed history is another backtest, not paper trading; only tests turn this on
+    # 07 controlled execution
+    daily_loss_halt: float = 0.02
+    drawdown_halt: float = 0.10
+    stale_data_hours: float = 96.0           # long enough to cover a weekend
+    order_freshness: float = 0.25            # a signal older than this fraction of a bar is not sent to a broker
+    max_top_up_days: float = 7.0             # how far behind stored data may be before a practice step refuses to run
+    # monitoring
+    alert_z: float = -2.0                    # shortfall against expectation that raises a warning
+    degraded_z: float = -3.0                 # ...and that pauses the deployment
+    cost_overrun: float = 1.5                # realised cost per trade over the assumed cost
+
+
+@dataclass(frozen=True)
 class Settings:
     costs: CostConfig = CostConfig()
     risk: RiskConfig = RiskConfig()
     validation: ValidationConfig = ValidationConfig()
     rule_limits: RuleRiskLimits = RuleRiskLimits()
     evaluation: EvaluationConfig = EvaluationConfig()
+    revalidation: RevalidationConfig = RevalidationConfig()
+    deploy: DeployConfig = DeployConfig()
     benchmark: str = DEFAULT_BENCHMARK
 
     def to_dict(self) -> dict:

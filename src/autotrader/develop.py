@@ -42,6 +42,16 @@ CREATE TABLE IF NOT EXISTS rule_strategies (
     name TEXT NOT NULL, hypothesis TEXT NOT NULL, spec_hash TEXT NOT NULL UNIQUE, spec_json TEXT NOT NULL,
     status TEXT NOT NULL, review_json TEXT NOT NULL, assumptions_json TEXT NOT NULL, code_path TEXT
 );
+CREATE TABLE IF NOT EXISTS lessons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL, symbol TEXT NOT NULL, timeframe TEXT NOT NULL, root_id INTEGER NOT NULL,
+    strategy_id INTEGER NOT NULL, parent_id INTEGER NOT NULL, area TEXT NOT NULL,
+    discovery TEXT NOT NULL, hypothesis TEXT NOT NULL, outcome TEXT NOT NULL, detail_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS holdout_looks (
+    root_id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL, strategy_id INTEGER NOT NULL, passed INTEGER NOT NULL, result_json TEXT NOT NULL
+);
 """
 
 
@@ -53,8 +63,9 @@ class StrategyBook:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(_SCHEMA)
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(rule_strategies)")}
-        if "evaluation_json" not in columns:                    # added with the backtest stage
-            self.db.execute("ALTER TABLE rule_strategies ADD COLUMN evaluation_json TEXT")
+        for column, kind in (("evaluation_json", "TEXT"), ("parent_id", "INTEGER"), ("root_id", "INTEGER"), ("origin_json", "TEXT")):
+            if column not in columns:                           # added by later stages; older databases gain them here
+                self.db.execute(f"ALTER TABLE rule_strategies ADD COLUMN {column} {kind}")
         self.db.commit()
 
     def close(self) -> None:
@@ -81,6 +92,69 @@ class StrategyBook:
         self.db.commit()
         return strategy_id
 
+    # ---- lineage: which strategy a version was derived from, and why ----
+
+    def set_lineage(self, strategy_id: int, parent_id: int, root_id: int, origin: dict) -> None:
+        self.db.execute("UPDATE rule_strategies SET parent_id = ?, root_id = ?, origin_json = ? WHERE id = ?",
+                        (parent_id, root_id, json.dumps(origin), strategy_id))
+        self.db.commit()
+
+    def root_of(self, strategy_id: int) -> int:
+        row = self.get(strategy_id)
+        return int(row["root_id"] or row["id"])
+
+    def lineage(self, root_id: int) -> list[dict]:
+        """The original strategy and every version derived from it, oldest first."""
+        rows = self.db.execute("SELECT * FROM rule_strategies WHERE id = ? OR root_id = ? ORDER BY id", (root_id, root_id)).fetchall()
+        return [self._row(r) for r in rows]
+
+    def find(self, spec_hash: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM rule_strategies WHERE spec_hash = ?", (spec_hash,)).fetchone()
+        return self._row(row) if row else None
+
+    def evaluated_ids(self, symbol: str, timeframe: str) -> set[int]:
+        """Every strategy ever backtested on this market: the count the luck hurdle is based on."""
+        rows = self.db.execute("SELECT id FROM rule_strategies WHERE symbol = ? AND timeframe = ? AND evaluation_json IS NOT NULL", (symbol, timeframe))
+        return {int(r["id"]) for r in rows}
+
+    # ---- lessons: what each change taught ----
+
+    def add_lesson(self, symbol: str, timeframe: str, root_id: int, strategy_id: int, parent_id: int, area: str,
+                   discovery: str, hypothesis: str, outcome: str, detail: dict) -> None:
+        self.db.execute("INSERT INTO lessons (created_at, symbol, timeframe, root_id, strategy_id, parent_id, area, discovery, hypothesis, outcome, detail_json)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (datetime.now(timezone.utc).isoformat(timespec="seconds"), symbol, timeframe, root_id, strategy_id, parent_id, area,
+                         discovery, hypothesis, outcome, json.dumps(detail)))
+        self.db.commit()
+
+    def lessons(self, symbol: str | None = None, timeframe: str | None = None, root_id: int | None = None) -> list[dict]:
+        query, args = "SELECT * FROM lessons WHERE 1 = 1", []
+        for column, value in (("symbol", symbol), ("timeframe", timeframe), ("root_id", root_id)):
+            if value is not None:
+                query, args = query + f" AND {column} = ?", args + [value]
+        out = []
+        for row in self.db.execute(query + " ORDER BY id", args):
+            item = dict(row)
+            item["detail"] = json.loads(item.pop("detail_json"))
+            out.append(item)
+        return out
+
+    # ---- unseen data: one look per lineage ----
+
+    def holdout_look(self, root_id: int) -> dict | None:
+        row = self.db.execute("SELECT * FROM holdout_looks WHERE root_id = ?", (root_id,)).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["result"] = json.loads(item.pop("result_json"))
+        item["passed"] = bool(item["passed"])
+        return item
+
+    def record_holdout_look(self, root_id: int, strategy_id: int, passed: bool, result: dict) -> None:
+        self.db.execute("INSERT INTO holdout_looks (root_id, created_at, strategy_id, passed, result_json) VALUES (?, ?, ?, ?, ?)",
+                        (root_id, datetime.now(timezone.utc).isoformat(timespec="seconds"), strategy_id, int(passed), json.dumps(result)))
+        self.db.commit()
+
     def set_code_path(self, strategy_id: int, path: str) -> None:
         self.db.execute("UPDATE rule_strategies SET code_path = ? WHERE id = ?", (path, strategy_id))
         self.db.commit()
@@ -93,6 +167,8 @@ class StrategyBook:
         item["assumptions"] = json.loads(item.pop("assumptions_json"))
         evaluation = item.pop("evaluation_json", None)
         item["evaluation"] = json.loads(evaluation) if evaluation else None
+        origin = item.pop("origin_json", None)
+        item["origin"] = json.loads(origin) if origin else None
         return item
 
     def get(self, strategy_id: int) -> dict:
@@ -132,7 +208,8 @@ class DevelopResult:
         return [s for s in self.strategies if s.status == "backtest_ready"]
 
 
-STATUS_LABELS = {"backtest_ready": "backtest-ready", "rejected": "REJECTED", "candidate": "candidate", "no_edge": "no edge found"}
+STATUS_LABELS = {"backtest_ready": "backtest-ready", "rejected": "REJECTED", "candidate": "candidate", "no_edge": "no edge found",
+                 "validated": "validated out-of-sample", "failed_out_of_sample": "failed out-of-sample", "degraded": "degraded in deployment"}
 
 
 def strategies_dir() -> Path:

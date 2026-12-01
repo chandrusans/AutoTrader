@@ -112,12 +112,15 @@ def reference_range(bars, start, end):
     return top.where(known), bottom.where(known)
 
 
-def simulate(bars, long_entry, short_entry, long_exit, short_exit, params):
+def simulate(bars, long_entry, short_entry, long_exit, short_exit, params, state=None):
     """Turn entry and exit conditions into a list of trades. One position at a time.
 
     Returns one row per trade: times, prices, stop and target, why it closed,
     the gross return in basis points, the risk taken (stop distance) and the
     result as a multiple of that risk. Costs are not applied here.
+
+    Pass a dict as ``state`` to learn where things stand after the last bar: the
+    open position if any, and what is due at the next bar's open.
     """
     opens, highs, lows, closes = (bars[c].to_numpy(dtype=float) for c in ("open", "high", "low", "close"))
     minute = bars["minute"].to_numpy()
@@ -229,6 +232,21 @@ def simulate(bars, long_entry, short_entry, long_exit, short_exit, params):
             elif go_short[i] and not go_long[i]:
                 pending = -1
 
+    if state is not None:
+        last = len(bars) - 1
+        still_open = bool(trades) and trades[-1][7] == "end_of_data"
+        state.update({
+            "bar": index[last] if last >= 0 else None,
+            "position": int(trades[-1][2]) if still_open else 0,
+            "entry_time": trades[-1][0] if still_open else None, "entry_price": trades[-1][3] if still_open else None,
+            "stop": stop if still_open else None, "target": target if still_open and np.isfinite(target) else None,
+            "size": size if still_open else None,
+            "bars_held": int(held) if still_open else 0,
+            "enter_next_open": int(pending),                       # +1 long, -1 short, 0 nothing
+            "exit_next_open": bool(still_open and ((trades[-1][2] > 0 and leave_long[last]) or (trades[-1][2] < 0 and leave_short[last]))),
+            "atr": float(average_range[last]) if last >= 0 and np.isfinite(average_range[last]) else None,
+            "close": float(closes[last]) if last >= 0 else None,
+        })
     columns = ["entry_time", "exit_time", "direction", "entry_price", "exit_price", "stop_price", "target_price",
                "exit_reason", "bars_held", "return_bps", "risk_bps", "r_multiple", "size"]
     return pd.DataFrame(trades, columns=columns)

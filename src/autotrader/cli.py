@@ -12,12 +12,15 @@ from .claude_proposer import ClaudeProposer
 from .codegen import render_python
 from .config import DEFAULT_BENCHMARK, DEFAULT_START, DEFAULT_UNIVERSE, Settings, cache_dir, db_path, kill_switch_path, load_dotenv
 from .data import load_market_data
+from . import deployment as deploy
 from .desk import ResearchDesk
 from .develop import STATUS_LABELS, StrategyBook, develop, render_develop_report, save_develop_report, strategy_card
 from .experiments import run_experiments, save_experiment_report
+from .improve import AREAS, run_improvement, save_improvement_report
 from .rule_backtest import FxCosts
 from .llm import StructuredLLM, has_credentials
 from .monitor import review
+from .rule_monitor import review_deployment
 from .pipeline import ingest, make_source, store_dir, update_all
 from .quality import summarize_reports, validate_market_data
 from .sources import SourceError
@@ -164,6 +167,165 @@ def cmd_backtest(args, registry: Registry) -> int:
     print(f"\n{len(chosen)} of {len(result.candidates)} strategies qualify as candidates"
           + (": " + ", ".join(f"#{c.strategy_id} {c.spec.name}" for c in chosen) if chosen else "."))
     print(f"Report: {path}")
+    return 0
+
+
+def cmd_improve(args, registry: Registry) -> int:
+    llm = _agents(args.agents, args.effort)
+    store, catalog = _stores()
+    book = StrategyBook(db_path())
+    try:
+        costs = FxCosts(spread_bps=args.spread_bps, commission_bps_per_side=args.commission_bps, slippage_bps_per_side=args.slippage_bps)
+        result = run_improvement(args.id, args.iterations, args.per_iteration, store, catalog, book, Settings(), costs=costs, llm=llm,
+                                 revalidate_best=not args.no_revalidate)
+    finally:
+        catalog.close()
+        book.close()
+    path = save_improvement_report(result)
+    print(f"\nReport: {path}")
+    return 0
+
+
+def _print_pipeline(status: list[dict]) -> None:
+    marks = {"passed": "PASS", "failed": "FAIL", "running": "RUNNING", "pending": "next", "blocked": "-"}
+    for entry in status:
+        print(f"  {entry['title']:<20} {marks[entry['state']]:<8} {entry['summary']}")
+        for gate in (entry["result"] or {}).get("gates", []) if entry["state"] == "failed" else []:
+            if not gate["passed"]:
+                print(f"      FAIL {gate['name'].replace('_', ' ')}: {gate['value']} (needs {gate['needed']}) {gate['detail']}")
+
+
+def cmd_deploy(args, registry: Registry) -> int:
+    store, catalog = _stores()
+    book, dbook = StrategyBook(db_path()), deploy.DeploymentBook(db_path())
+    settings = Settings()
+    costs = FxCosts()
+    try:
+        if args.action == "check":
+            print(f"Deployment pipeline for #{args.id} {book.get(args.id)['name']}")
+            status = deploy.check_pipeline(args.id, store, catalog, book, dbook, settings, costs, log=lambda _: None)
+            _print_pipeline(status)
+            reached = next((e for e in status if e["state"] != "passed"), None)
+            print("\nEvery validation stage passed." if reached and reached["stage"] == "paper_trading" else
+                  f"\nStopped at {reached['title']}. A strategy must earn each stage in order." if reached else "")
+        elif args.action == "status":
+            if args.id is not None:
+                print(f"Deployment pipeline for #{args.id} {book.get(args.id)['name']}")
+                _print_pipeline(deploy.pipeline_status(args.id, book, dbook, settings))
+            else:
+                runs = dbook.deployments()
+                if not runs:
+                    print("No deployments. A strategy reaches paper trading after 'autotrader deploy check ID' passes stages 01 to 04.")
+                for run in runs:
+                    fills = dbook.executions(run["id"])
+                    equity = fills[-1]["equity_after"] if fills else 1.0
+                    print(f"#{run['id']} {run['mode']:<5} {run['status']:<8} strategy #{run['strategy_id']} {book.get(run['strategy_id'])['name']}: {len(fills)} trades, "
+                          f"net {equity - 1:+.2%}, last bar {str(run['last_bar_ts'] or 'never stepped')[:16]}" + (f" [{run['status_reason']}]" if run["status_reason"] else ""))
+                if kill_switch_path().exists():
+                    print(f"KILL SWITCH IS ON: no orders are sent until {kill_switch_path()} is removed.")
+        elif args.action == "broker":
+            from .oanda import OandaPractice
+            client = OandaPractice()
+            account, quote = client.account(), client.price(args.symbol)
+            print("Connected to OANDA's practice server (virtual money). This check only reads; it places no orders.")
+            print(f"  account {account.get('alias') or account['id']}: value {account['nav']:,.2f} {account['currency']}, {account['open_trades']} open trades")
+            print(f"  {args.symbol.upper()}: bid {quote['bid']}, ask {quote['ask']}, spread {(quote['ask'] - quote['bid']) / quote['bid'] * 1e4:.2f} bps, "
+                  f"{'tradeable' if quote['tradeable'] else 'NOT tradeable right now'}")
+            print(f"  open position in {args.symbol.upper()}: {client.position(args.symbol):+,.0f} units")
+            base, counter = args.symbol.upper()[:3], args.symbol.upper()[3:6]
+            if account["currency"] not in (base, counter):
+                print(f"  NOTE: the account is in {account['currency']}; orders in {args.symbol.upper()} need an account in {base} or {counter} and will be refused.")
+        elif args.action == "paper":
+            run = deploy.start_paper(args.id, args.by, store, catalog, book, dbook, settings, from_day=args.from_day, broker=args.broker)
+            if args.broker != "simulated":
+                print("Orders will be placed on the practice account (virtual money). The performance ledger stays simulated; the account's own statement shows the real fills.")
+            print(f"Paper deployment #{run} started for #{args.id} by {args.by}" + (f", replaying from {args.from_day}" if args.from_day else ", from the latest bar") + ".")
+            if args.from_day:
+                print("Replayed history is shown for inspection but does not count toward stage 05: paper trading has to be earned on data that arrives from now on.")
+            print(f"After each 'autotrader data update', run 'autotrader deploy step {run}'.")
+        elif args.action == "step":
+            runs = [args.id] if args.id is not None else [r["id"] for r in dbook.deployments() if r["status"] != "stopped"]
+            if not runs:
+                print("No deployments to step.")
+            for run in runs:
+                result = deploy.step(run, store, catalog, book, dbook, settings, costs)
+                held = {1: "long", -1: "short", 0: "flat"}[result["position"]["direction"] or 0]
+                print(f"#{run}: {result['filled']} new fills, {result['blocked']} signals not taken, equity {result['equity'] - 1:+.2%}, now {held}, data to {result['last_bar'][:16]}"
+                      + (" (KILL SWITCH ON)" if result["kill_switch"] else ""))
+                if result["order"] and "broker_position" in result["order"]:
+                    print(f"   practice account: {result['order']['broker_position']:+,.0f} units held; {result['order']['status']}")
+        elif args.action == "monitor":
+            runs = [args.id] if args.id is not None else [r["id"] for r in dbook.deployments() if r["status"] != "stopped"]
+            if not runs:
+                print("No deployments to monitor.")
+            for run in runs:
+                report = review_deployment(run, store, catalog, book, dbook, settings, costs)
+                perf = report["performance"]
+                print(f"#{run} {report['strategy']} ({report['mode']}): {report['verdict'].upper().replace('_', ' ')}")
+                if perf.get("trades"):
+                    print(f"   performance: {perf['trades']} trades, net {perf['net_return']:+.2%}, drawdown {perf['max_drawdown']:.2%}, "
+                          f"{perf['expectancy_bps']:+.2f} bps a trade (validation {perf['expected_expectancy_bps']})")
+                    print(f"   execution: {report['execution']['average_cost_bps']} bps cost a trade (assumed {report['execution']['assumed_cost_bps']}); "
+                          f"exposure: {report['exposure']['average_position_size']}x average, {report['exposure']['concentration']}")
+                print(f"   market: volatility {report['regime'].get('volatility_now', '?')}, trend {report['regime'].get('trend_now', '?')}; "
+                      f"data {report['health'].get('data_age_hours', '?')} hours old, quality {report['health']['data_quality']}")
+                for alert in report["alerts"]:
+                    print(f"   {alert['severity'].upper():<8} [{alert['kind']}] {alert['message']}")
+                if report["diagnosis"]:
+                    print(f"   Diagnosis (research ticket #{report['ticket']}):")
+                    for cause in report["diagnosis"]["causes"]:
+                        print(f"     {cause['cause']}: {cause['evidence']}")
+                    for line in report["diagnosis"]["next_steps"]:
+                        print(f"     -> {line}")
+        elif args.action == "approve":
+            evidence = deploy.approve_live(args.id, args.by, args.note, book, dbook, settings)
+            print(f"Strategy #{args.id} approved for live execution by {args.by}. Evidence on record:")
+            for stage, summary in evidence.items():
+                print(f"  {deploy.STAGE_TITLES[stage]}: {summary}")
+        elif args.action == "live":
+            run = deploy.go_live(args.id, args.by, args.broker, store, catalog, book, dbook, settings)
+            print(f"Live deployment #{run} started.")
+        elif args.action == "log":
+            for e in dbook.executions(args.id, status=None):
+                if e["status"] == "filled":
+                    print(f"{e['entry_time'][:16]} -> {e['exit_time'][:16]}  {'long ' if e['direction'] > 0 else 'short'} {e['size']:.2f}x  {e['entry_price']:.5f} -> {e['exit_price']:.5f}  "
+                          f"{e['exit_reason']:<8} gross {e['gross_bps']:+7.2f}  cost {e['spread_bps'] + e['commission_bps'] + e['slippage_bps']:.2f}  net {e['net_bps']:+7.2f} bps")
+                else:
+                    print(f"{e['entry_time'][:16]}  NOT TAKEN: {e['exit_reason']}")
+            for order in dbook.orders(args.id):
+                print(f"order {order['bar_ts'][:16]}  {order['action']:<5} {'long ' if order['direction'] > 0 else 'short'} {order['status']}")
+            for alert in dbook.alerts(args.id)[-10:]:
+                print(f"alert {alert['created_at'][:16]} {alert['severity']:<8} [{alert['kind']}] {alert['message']}")
+        elif args.action == "pause":
+            deploy.pause(args.id, args.by, args.reason, dbook)
+            print(f"Deployment #{args.id} paused by {args.by}.")
+        elif args.action == "resume":
+            deploy.resume(args.id, args.by, dbook)
+            print(f"Deployment #{args.id} resumed by {args.by}. Signals missed while paused are not taken late.")
+        elif args.action == "stop":
+            deploy.stop(args.id, args.by, args.reason, dbook)
+            print(f"Deployment #{args.id} stopped.")
+    finally:
+        catalog.close()
+        book.close()
+        dbook.close()
+    return 0
+
+
+def cmd_lessons(args, registry: Registry) -> int:
+    book = StrategyBook(db_path())
+    try:
+        lessons = book.lessons(symbol=args.symbol.upper() if args.symbol else None)
+    finally:
+        book.close()
+    if not lessons:
+        print("No lessons yet. Run 'autotrader improve ID' on a backtest-ready strategy.")
+    for lesson in lessons:
+        detail = lesson["detail"]
+        print(f"#{lesson['strategy_id']:<3} from #{lesson['parent_id']:<3} {lesson['symbol']:<7} {AREAS.get(lesson['area'], lesson['area']):<17} "
+              f"{lesson['outcome']:<15} {detail.get('change_bps', 0):+6.2f} bps  {detail.get('change', '')}")
+        if args.verbose:
+            print(f"      discovery: {lesson['discovery']}\n      hypothesis: {lesson['hypothesis']}")
     return 0
 
 
@@ -431,6 +593,58 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="high")
     p.set_defaults(func=cmd_backtest)
 
+    p = sub.add_parser("improve", help="run the improvement loop on a strategy: evaluate, change, retest, revalidate")
+    p.add_argument("id", type=int, help="any strategy in the line to improve")
+    p.add_argument("--iterations", type=int, default=3, help="rounds of improvement")
+    p.add_argument("--per-iteration", type=int, default=3, help="new versions tested each round")
+    p.add_argument("--no-revalidate", action="store_true", help="stop before the one look at unseen data")
+    p.add_argument("--spread-bps", type=float, default=FxCosts().spread_bps)
+    p.add_argument("--commission-bps", type=float, default=FxCosts().commission_bps_per_side)
+    p.add_argument("--slippage-bps", type=float, default=FxCosts().slippage_bps_per_side)
+    p.add_argument("--agents", choices=["auto", "claude", "rules"], default="auto", help="who proposes the changes: Claude or the rule-based stand-in")
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="high")
+    p.set_defaults(func=cmd_improve)
+
+    p = sub.add_parser("deploy", help="the staged path from backtest to controlled execution for rule strategies")
+    actions = p.add_subparsers(dest="action", required=True)
+    a = actions.add_parser("check", help="run stages 01 to 04: backtest, out-of-sample, walk-forward, Monte Carlo")
+    a.add_argument("id", type=int, help="strategy id")
+    a = actions.add_parser("status", help="where a strategy stands in the pipeline, or list deployments")
+    a.add_argument("id", type=int, nargs="?", default=None, help="strategy id")
+    a = actions.add_parser("paper", help="05: start paper trading a strategy that passed stages 01 to 04")
+    a.add_argument("id", type=int, help="strategy id")
+    a.add_argument("--by", required=True, help="your name")
+    a.add_argument("--from-day", default=None, help="replay from this date instead of starting at the latest bar")
+    a.add_argument("--broker", default="simulated", choices=["simulated", "oanda_practice"], help="where paper orders go: the built-in simulation or your OANDA practice account")
+    a = actions.add_parser("broker", help="read-only check of the OANDA practice connection (places no orders)")
+    a.add_argument("--symbol", default="EURUSD")
+    a = actions.add_parser("step", help="process the bars that have arrived since the last step")
+    a.add_argument("id", type=int, nargs="?", default=None, help="deployment id (default: all)")
+    a = actions.add_parser("monitor", help="alerts, regime changes and system health; pauses and diagnoses a degraded deployment")
+    a.add_argument("id", type=int, nargs="?", default=None, help="deployment id (default: all)")
+    a = actions.add_parser("approve", help="06: the human approval gate for live execution")
+    a.add_argument("id", type=int, help="strategy id")
+    a.add_argument("--by", required=True, help="your name; recorded with the approval")
+    a.add_argument("--note", default=None)
+    a = actions.add_parser("live", help="07: start controlled live execution (needs approval and a live broker adapter)")
+    a.add_argument("id", type=int, help="strategy id")
+    a.add_argument("--by", required=True)
+    a.add_argument("--broker", default="none", help="name of an installed live broker adapter")
+    a = actions.add_parser("log", help="execution log and recent alerts for a deployment")
+    a.add_argument("id", type=int, help="deployment id")
+    for name, text in (("pause", "stop taking new trades"), ("resume", "put a paused deployment back in service"), ("stop", "end a deployment for good")):
+        a = actions.add_parser(name, help=text)
+        a.add_argument("id", type=int, help="deployment id")
+        a.add_argument("--by", required=True)
+        if name != "resume":
+            a.add_argument("--reason", default="operator decision")
+    p.set_defaults(func=cmd_deploy)
+
+    p = sub.add_parser("lessons", help="what each change to a strategy taught")
+    p.add_argument("--symbol", default=None)
+    p.add_argument("--verbose", action="store_true", help="show the discovery and hypothesis behind each change")
+    p.set_defaults(func=cmd_lessons)
+
     p = sub.add_parser("strategies", help="list formal strategies, or show one by id")
     p.add_argument("id", type=int, nargs="?", default=None)
     p.add_argument("--code", action="store_true", help="print the strategy's Python module")
@@ -515,7 +729,7 @@ def main(argv: list[str] | None = None) -> int:
     registry = Registry(db_path())
     try:
         return args.func(args, registry)
-    except (paper.DeploymentError, KeyError, ValueError, RuntimeError, FileNotFoundError) as error:
+    except (paper.DeploymentError, deploy.DeploymentBlocked, KeyError, ValueError, RuntimeError, FileNotFoundError) as error:   # OandaError is a RuntimeError
         message = error.args[0] if isinstance(error, KeyError) and error.args else error
         print(f"error: {message}", file=sys.stderr)
         return 1

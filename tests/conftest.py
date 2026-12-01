@@ -12,6 +12,10 @@ SYMBOLS = ["SPY"] + [f"S{i:02d}" for i in range(1, 10)]
 def isolated_home(tmp_path, monkeypatch):
     """Keep the database, cache and kill switch out of the real project state."""
     monkeypatch.setenv("AUTOTRADER_HOME", str(tmp_path / "home"))
+    # Tests must never pick up real keys from .env: that would spend money on Claude and reach a real OANDA account.
+    monkeypatch.setattr("autotrader.cli.load_dotenv", lambda *args, **kwargs: None)
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OANDA_API_TOKEN", "OANDA_ACCOUNT_ID"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture(scope="session")
