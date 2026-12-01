@@ -80,7 +80,7 @@ def check_risk_conditions(spec: RuleSpec, limits: RuleRiskLimits) -> list[Review
     over = risk.max_trades_per_day > limits.max_trades_per_day
     checks.append(ReviewCheck("trades_per_day", "fail" if over else "pass",
                               f"at most {risk.max_trades_per_day} trade{'s' if risk.max_trades_per_day != 1 else ''} a day (limit {limits.max_trades_per_day})"))
-    ways_out = [name for name, present in (("a target", risk.target), ("an exit rule", spec.long_exit or spec.short_exit),
+    ways_out = [name for name, present in (("a target", risk.target), ("a trailing stop", risk.trail_atr), ("an exit rule", spec.long_exit or spec.short_exit),
                                            ("a time exit", risk.time_exit), ("a bar limit", risk.max_bars)) if present]
     checks.append(ReviewCheck("exit", "pass" if ways_out else "fail",
                               "besides the stop, a position closes on " + ", ".join(ways_out) if ways_out

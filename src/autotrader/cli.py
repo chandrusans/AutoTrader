@@ -13,7 +13,9 @@ from .codegen import render_python
 from .config import DEFAULT_BENCHMARK, DEFAULT_START, DEFAULT_UNIVERSE, Settings, cache_dir, db_path, kill_switch_path, load_dotenv
 from .data import load_market_data
 from .desk import ResearchDesk
-from .develop import StrategyBook, develop, render_develop_report, save_develop_report, strategy_card
+from .develop import STATUS_LABELS, StrategyBook, develop, render_develop_report, save_develop_report, strategy_card
+from .experiments import run_experiments, save_experiment_report
+from .rule_backtest import FxCosts
 from .llm import StructuredLLM, has_credentials
 from .monitor import review
 from .pipeline import ingest, make_source, store_dir, update_all
@@ -144,6 +146,27 @@ def cmd_develop(args, registry: Registry) -> int:
     return 0
 
 
+def cmd_backtest(args, registry: Registry) -> int:
+    llm = _agents(args.agents, args.effort)
+    store, catalog = _stores()
+    book = StrategyBook(db_path())
+    try:
+        ids = args.ids or [item["id"] for item in book.all() if item["status"] != "rejected" and (args.symbol is None or item["symbol"] == args.symbol.upper())]
+        if not ids:
+            raise RuntimeError("no strategies to backtest; write some with 'autotrader develop' first")
+        costs = FxCosts(spread_bps=args.spread_bps, commission_bps_per_side=args.commission_bps, slippage_bps_per_side=args.slippage_bps)
+        result = run_experiments(ids, args.vary, store, catalog, book, Settings(), costs=costs, llm=llm)
+    finally:
+        catalog.close()
+        book.close()
+    path = save_experiment_report(result)
+    chosen = result.selected()
+    print(f"\n{len(chosen)} of {len(result.candidates)} strategies qualify as candidates"
+          + (": " + ", ".join(f"#{c.strategy_id} {c.spec.name}" for c in chosen) if chosen else "."))
+    print(f"Report: {path}")
+    return 0
+
+
 def cmd_strategies(args, registry: Registry) -> int:
     book = StrategyBook(db_path())
     try:
@@ -152,9 +175,11 @@ def cmd_strategies(args, registry: Registry) -> int:
             if not items:
                 print("No strategies yet. Write one with: autotrader develop EURUSD --hypothesis \"...\"")
             for item in items:
-                state = "backtest-ready" if item["status"] == "backtest_ready" else "rejected"
-                print(f"#{item['id']:<3} {state:<14} {item['symbol']:<7} {item['timeframe']:<3} {item['family'].replace('_', ' '):<15} "
-                      f"{item['review']['trades']:>5} review trades  {item['name']}")
+                state = STATUS_LABELS.get(item["status"], item["status"]).lower()
+                tested = item["evaluation"]
+                result = (f"net {tested['metrics']['net_return']:+7.2%}  rank {tested['rank']}/{tested['of']}" if tested
+                          else f"{item['review']['trades']:>5} review trades")
+                print(f"#{item['id']:<3} {state:<14} {item['symbol']:<7} {item['timeframe']:<3} {item['family'].replace('_', ' '):<15} {result:<24} {item['name']}")
             return 0
         item = book.get(args.id)
     finally:
@@ -394,6 +419,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agents", choices=["auto", "claude", "rules"], default="auto", help="who formalises and reviews: Claude or the rule-based stand-ins")
     p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="high")
     p.set_defaults(func=cmd_develop)
+
+    p = sub.add_parser("backtest", help="backtest rule strategies, rank them and diagnose the results")
+    p.add_argument("ids", type=int, nargs="*", help="strategy ids (default: every strategy that passed review)")
+    p.add_argument("--symbol", default=None, help="with no ids: only this symbol's strategies")
+    p.add_argument("--vary", action="store_true", help="also test variations of each strategy (filters, exits, stops)")
+    p.add_argument("--spread-bps", type=float, default=FxCosts().spread_bps, help="spread paid once per round trip")
+    p.add_argument("--commission-bps", type=float, default=FxCosts().commission_bps_per_side, help="commission per side")
+    p.add_argument("--slippage-bps", type=float, default=FxCosts().slippage_bps_per_side, help="slippage per side")
+    p.add_argument("--agents", choices=["auto", "claude", "rules"], default="auto", help="who interprets the results: Claude or the rule-based stand-in")
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="high")
+    p.set_defaults(func=cmd_backtest)
 
     p = sub.add_parser("strategies", help="list formal strategies, or show one by id")
     p.add_argument("id", type=int, nargs="?", default=None)

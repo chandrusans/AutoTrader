@@ -571,7 +571,7 @@ Operands are {{"name", "window", "value"}}; set window and value to 0 when unuse
 
 Operators: ">", "<", "crosses_above", "crosses_below". All times are London time (HH:MM). Conditions are \
 evaluated at a bar's close and entries are filled at the next bar's open. Every strategy must have a stop. \
-Use null for target, time_exit, max_bars and reference_range when not wanted, and an empty list for a side \
+Use null for target, trail_atr, time_exit, max_bars and reference_range when not wanted, and an empty list for a side \
 that is not traded.
 
 # The four families
@@ -633,3 +633,115 @@ def logic_review_by_rules(hypothesis: str, spec: RuleSpec, assumptions: list[str
     notes = ("The rules are consistent with the hypothesis as far as these rule-based checks can tell; they cannot judge meaning."
              if not issues else "The rules do not match the hypothesis in the ways listed.")
     return LogicReview(faithful=not issues, issues=issues, notes=notes)
+
+
+# ---- evaluating backtests ----------------------------------------------------
+
+class QuantEvaluation(_Strict):
+    summary: str
+    selection: str
+    weaknesses: list[str]
+    overfitting: list[str]
+    next_experiments: list[str]
+
+
+QUANT_EVALUATOR = Agent("Quant Analyst", (
+    "You are the quant analyst on a systematic trading research desk. A set of strategies has just been "
+    "backtested on the training period, net of costs. You are given, for each: the key metrics (net return, "
+    "profit factor, maximum drawdown, expectancy, trade count, risk exposure), the gates it passed and failed, "
+    "its rank, its results split by volatility regime, session, trend, direction and year, its weak conditions, "
+    "how its expectancy held up in consecutive stretches and at higher costs, and, where computed, how it "
+    "changed when each parameter was nudged.\n\n"
+    "Select on evidence and robustness, not on the highest historical return. A strategy that failed a gate is "
+    "not a candidate, whatever its return. In 'summary', say what the batch shows in two or three sentences. In "
+    "'selection', name the candidates and why, or say plainly that none qualifies and which gate decided it. In "
+    "'weaknesses', give the conditions where the strategies lose, with the numbers. In 'overfitting', give the "
+    "signs that a result may not be real: parameter sensitivity, one good stretch carrying the total, an edge "
+    "smaller than its costs, the number of things compared. In 'next_experiments', propose specific tests that "
+    "follow from a weakness found here; do not propose re-tuning a parameter until a strategy passes, and if the "
+    "evidence says the idea has no edge, recommend dropping it." + _SHARED
+), QuantEvaluation)
+
+
+def _pct(value) -> str:
+    return "n/a" if value is None else f"{value:+.1%}"
+
+
+def evaluation_by_rules(batch: dict) -> QuantEvaluation:
+    """A plain reading of the batch from its numbers."""
+    rows = batch["strategies"]
+    candidates = [r for r in rows if r["verdict"] == "candidate"]
+    best = rows[0] if rows else None
+    weaknesses, overfitting, experiments = [], [], []
+    if not rows:
+        return QuantEvaluation(summary="Nothing was backtested.", selection="No candidates.", weaknesses=[], overfitting=[], next_experiments=[])
+
+    profitable = [r for r in rows if (r["metrics"].get("expectancy_bps") or 0) > 0]
+    gross_only = [r for r in rows if (r["metrics"].get("gross_t_stat") or 0) >= 2 and (r["metrics"].get("expectancy_bps") or 0) <= 0]
+    summary = (f"{len(rows)} strategies were backtested on {batch['training_days']} training days at {batch['round_trip_cost_bps']:g} bps a round trip. "
+               f"{len(profitable)} had positive expectancy after costs and {len(candidates)} passed every gate.")
+    if candidates:
+        names = ", ".join(f"#{r['id']} {r['name']}" for r in candidates)
+        selection = (f"Candidates: {names}. They passed every gate: enough trades, positive expectancy beyond the luck hurdle of t = "
+                     f"{batch['t_hurdle']:.2f}, profit factor, drawdown, consistency across stretches, doubled costs and nearby parameters.")
+    else:
+        failed = {}
+        for r in rows:
+            for gate in r["gates"]:
+                if not gate["passed"]:
+                    failed[gate["name"]] = failed.get(gate["name"], 0) + 1
+        decisive = ", ".join(f"{name} ({count})" for name, count in sorted(failed.items(), key=lambda kv: -kv[1])[:4])
+        selection = (f"No strategy qualifies. The top-ranked, #{best['id']} {best['name']}, returned {_pct(best['metrics'].get('net_return'))} with profit factor "
+                     f"{best['metrics'].get('profit_factor')}; rank 1 means least bad here, not good. Gates failed most often: {decisive}.")
+
+    for r in rows[:3]:
+        for weak in r["weak_periods"][:2]:
+            weaknesses.append(f"#{r['id']} {r['name']}: loses in {weak['dimension'].replace('_', ' ')} = {weak['condition']} "
+                              f"({weak['expectancy_bps']:+.2f} bps over {weak['trades']} trades) while making money elsewhere.")
+        everywhere = r.get("loses_in_every_condition_of") or []
+        if everywhere and not r["weak_periods"]:
+            weaknesses.append(f"#{r['id']} {r['name']}: loses in every condition of " + ", ".join(e.replace("_", " ") for e in everywhere)
+                              + ". There is no period where it works, so no filter will rescue it.")
+    if gross_only:
+        overfitting.append(f"{len(gross_only)} strategies have a reliable edge before costs and lose it after: the edge is smaller than the {batch['round_trip_cost_bps']:g} bps it costs to trade.")
+    for r in rows:
+        sens = r.get("sensitivity")
+        if sens and sens.get("fragile"):
+            overfitting.append(f"#{r['id']} {r['name']} is fragile: only {sens['share_holding']:.0%} of nearby parameter settings keep half its expectancy "
+                               f"(most sensitive to {sens['most_sensitive']}).")
+        folds = [f for f in r.get("folds", []) if f is not None]
+        if folds and (r["metrics"].get("expectancy_bps") or 0) > 0 and sum(f > 0 for f in folds) <= len(folds) // 2:
+            overfitting.append(f"#{r['id']} {r['name']} made its money in {sum(f > 0 for f in folds)} of {len(folds)} stretches of the history.")
+    if len(rows) > 1:
+        overfitting.append(f"{len(rows)} strategies were compared, so the bar for significance was raised to t = {batch['t_hurdle']:.2f}; "
+                           "the best of several is expected to look good by chance.")
+
+    families = sorted({r["family"] for r in rows})
+    if candidates:
+        experiments.append("Take the candidates to out-of-sample validation on the held-back days without changing them.")
+    elif gross_only and not profitable:
+        experiments.append("The edge before costs is real but thinner than costs. Test versions that trade less often and hold longer (a higher timeframe, a wider target), so each trade's move is large relative to the cost.")
+    elif not profitable:
+        experiments.append(f"Drop these {', '.join(f.replace('_', ' ') for f in families)} rules on this instrument and timeframe: none shows a reliable edge even before costs, and variations did not change that.")
+        experiments.append("If the idea is still worth pursuing, test it where it is more likely to hold: another instrument, a higher timeframe, or a different definition of the setup.")
+    seen = set()
+    for r in rows[:3]:
+        for weak in r["weak_periods"][:3]:
+            key = (weak["dimension"], weak["condition"])
+            if key in seen or not profitable:
+                continue
+            seen.add(key)
+            if weak["dimension"] == "volatility_regime":
+                other = "high" if weak["condition"] == "low" else "low"
+                experiments.append(f"Test the same rules restricted to {other}-volatility days: {weak['condition']}-volatility days lost {abs(weak['expectancy_bps']):.2f} bps a trade.")
+            elif weak["dimension"] == "direction":
+                other = "short" if weak["condition"] == "long" else "long"
+                experiments.append(f"Test a {other}-only version: the {weak['condition']} side lost {abs(weak['expectancy_bps']):.2f} bps a trade.")
+            elif weak["dimension"] == "session":
+                experiments.append(f"Narrow the entry window to exclude the {weak['condition'].replace('_', ' ')} part of the day, where entries lost {abs(weak['expectancy_bps']):.2f} bps a trade.")
+            elif weak["dimension"] == "trend":
+                experiments.append(f"Add a trend condition: trades taken when the daily trend was {weak['condition']} lost {abs(weak['expectancy_bps']):.2f} bps each.")
+    if profitable and not candidates:
+        experiments.append("Do not re-tune the strategies with positive expectancy to get them over the gates; test them unchanged on another instrument or period instead.")
+    return QuantEvaluation(summary=summary, selection=selection, weaknesses=weaknesses[:6], overfitting=overfitting[:6],
+                           next_experiments=list(dict.fromkeys(experiments))[:6])

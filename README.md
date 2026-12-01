@@ -126,6 +126,44 @@ generated module embeds a verbatim copy of the indicator and trade-logic code th
 Stage 05 reports how many trades the strategy took, never whether they made money. Profit is the backtest's
 question, and only backtest-ready strategies get to ask it.
 
+## Backtesting and evaluation
+
+Every backtest-ready strategy goes through the same systematic experiments, and is selected on evidence and
+robustness rather than on the highest historical return:
+
+```bash
+.venv/bin/autotrader backtest 4 --vary
+```
+
+| Step | What happens |
+| --- | --- |
+| Backtest | The strategy's reviewed trade logic is run over the training days and charged costs |
+| 01 Compare variations | With `--vary`: volatility filters, a trend filter, wider and tighter stops, different targets, a trailing exit, each changing one thing |
+| 02 Rank candidates | On net return, profit factor, drawdown, expectancy, significance, consistency and cost stress together |
+| 03 Identify weak periods | Results split by volatility regime, session, trend, direction and year |
+| 04 Detect overfitting | Each parameter moved about 20% either way; results in five consecutive stretches; a luck hurdle that rises with the number of strategies compared |
+| 05 Recommend next experiments | From what the evidence shows, including dropping the idea |
+
+The key metrics are net return, profit factor, maximum drawdown, expectancy per trade, trade count, and risk
+exposure (position size, time in the market, volatility, and how concentrated the profit is).
+
+A strategy is a **candidate** only if it passes every gate: at least 100 trades, positive expectancy after
+costs, a t-statistic above the luck hurdle, profit factor of 1.1 or more, drawdown within 15%, positive
+expectancy in most stretches of the history and at doubled costs, and an edge that survives nearby parameter
+settings. The ranking orders everything else by how close it came, so rank 1 can be a strategy that does not
+qualify, and the report says so. Thresholds are in `EvaluationConfig`.
+
+A condition is called a weak period only if the strategy makes money in another condition of the same kind. A
+strategy that loses in every regime has no weak period; it has no edge, and no filter is recommended for it.
+
+Costs default to 1.6 basis points a round trip (0.8 spread, 0.3 commission and 0.1 slippage per side), which is
+on the expensive side for a major pair; change them with `--spread-bps`, `--commission-bps` and
+`--slippage-bps`. Everything runs on the training days; the held-back days stay untouched for validation.
+
+The engine is this project's own: the event-driven trade logic each strategy was reviewed against, with costs
+and accounting on top. vectorbt and LEAN are not used. Their fill rules differ from the reviewed ones, so their
+numbers would not reconcile with the strategy code, and LEAN needs its own runtime.
+
 ## Quick start
 
 ```bash
@@ -149,6 +187,7 @@ To try everything offline with generated data, add `--provider synthetic` to the
 | Get FX data | `autotrader data ingest EURUSD --start 2019-01-01`, then `data status`, `data quality EURUSD`, `data update` |
 | Ask about a market | `autotrader study EURUSD --question "..."` |
 | Turn an idea into a strategy | `autotrader develop EURUSD --hypothesis "..."`, then `strategies`, `strategies 1`, `strategies 1 --code` |
+| Backtest and rank strategies | `autotrader backtest 1 2 3` (add `--vary` to test variations; no ids means every reviewed strategy) |
 | Research | `autotrader research --objective "..." --iterations 3 --per-iteration 6` |
 | Read the run's report | `autotrader report` (or `autotrader report 2` for run 2) |
 | See what passed | `autotrader leaderboard` (add `--all` for rejections) |
@@ -211,8 +250,10 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
 - The backtest treats positions as rebalanced to target weight daily and ignores weight drift, so turnover is
   slightly understated. The paper ledger holds real share counts and skips trades under 0.5% of equity.
 - After a drawdown halt, the backtest goes flat from the next day without modelling the overnight gap.
-- Rule strategies from `develop` are backtest-ready but not yet backtested: there is no intraday backtest with
-  costs, metrics and validation gates yet, and paper trading still runs the daily, long-only portfolio specs.
+- Rule strategies are backtested on the training days only. Out-of-sample validation on the held-back days is
+  not built for them yet, and paper trading still runs only the daily, long-only portfolio specs.
+- Rule-strategy equity moves when a trade closes, so drawdown is the closed-trade drawdown and understates
+  losses that were open in between.
 - In a rule strategy, a bar whose range covers both stop and target is counted as a stop, positions are sized
   with no leverage by default, and prices are one side of the quote, so spread is not yet in the fills.
 - The rule-based stand-in for the strategy researcher matches keywords. It writes down what it assumed, but it
@@ -243,6 +284,7 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
 | `rulespec.py`, `families.py` | Formal rules for one instrument, and the four strategy families |
 | `rule_runtime.py`, `rule_engine.py` | Indicators and trade logic; running a rule spec and compiling it to Python |
 | `review.py`, `develop.py` | Code review and tests; the six-stage hypothesis-to-strategy pipeline |
+| `rule_backtest.py`, `experiments.py` | Backtest with costs and key metrics; variations, ranking, weak periods, overfitting checks |
 | `studies.py`, `study_desk.py` | Market studies and the investigation report |
 | `data.py` | Daily universe for the strategy desk: providers, parquet cache |
 | `spec.py`, `indicators.py`, `signals.py` | Strategy engine: the spec, indicators, target weights |
@@ -271,6 +313,7 @@ Local state (data cache, database, reports, kill switch) lives in `var/`, which 
 The suite runs offline on generated data. It checks, among other things, that no indicator or signal looks
 ahead, that cleaning catches every planted data fault and leaves good data alone, that studies find nothing in
 noise and do find a planted effect, that stops, targets and time exits fill at the right prices, that the review
-catches a strategy which peeks at future bars, that fills happen at the next open, that nothing is validated on random walks, that in-sample results
+catches a strategy which peeks at future bars, that ranking puts a well-evidenced strategy above a higher-returning
+weak one, that nothing qualifies on noise while a planted edge does, that fills happen at the next open, that nothing is validated on random walks, that in-sample results
 do not change when holdout prices change, that no agent is ever sent a holdout number, that generated Python
 matches the engine, and that the approval gate cannot be skipped.

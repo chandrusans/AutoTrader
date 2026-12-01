@@ -52,10 +52,19 @@ class StrategyBook:
         self.db = sqlite3.connect(str(path))
         self.db.row_factory = sqlite3.Row
         self.db.executescript(_SCHEMA)
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(rule_strategies)")}
+        if "evaluation_json" not in columns:                    # added with the backtest stage
+            self.db.execute("ALTER TABLE rule_strategies ADD COLUMN evaluation_json TEXT")
         self.db.commit()
 
     def close(self) -> None:
         self.db.close()
+
+    def set_status(self, strategy_id: int, status: str, evaluation: dict | None = None) -> None:
+        """Record where a strategy stands after backtesting, with the evidence."""
+        self.db.execute("UPDATE rule_strategies SET status = ?, evaluation_json = ? WHERE id = ?",
+                        (status, json.dumps(evaluation) if evaluation is not None else None, strategy_id))
+        self.db.commit()
 
     def save(self, spec: RuleSpec, hypothesis: str, status: str, review: ReviewReport, assumptions: list[str]) -> int:
         existing = self.db.execute("SELECT id FROM rule_strategies WHERE spec_hash = ?", (spec.spec_hash(),)).fetchone()
@@ -82,6 +91,8 @@ class StrategyBook:
         item["spec"] = RuleSpec.model_validate_json(item.pop("spec_json"))
         item["review"] = json.loads(item.pop("review_json"))
         item["assumptions"] = json.loads(item.pop("assumptions_json"))
+        evaluation = item.pop("evaluation_json", None)
+        item["evaluation"] = json.loads(evaluation) if evaluation else None
         return item
 
     def get(self, strategy_id: int) -> dict:
@@ -119,6 +130,9 @@ class DevelopResult:
 
     def ready(self) -> list[Developed]:
         return [s for s in self.strategies if s.status == "backtest_ready"]
+
+
+STATUS_LABELS = {"backtest_ready": "backtest-ready", "rejected": "REJECTED", "candidate": "candidate", "no_edge": "no edge found"}
 
 
 def strategies_dir() -> Path:
@@ -240,7 +254,7 @@ def develop(hypothesis: str, symbol: str, timeframe: str, store: BarStore, catal
 # ---- the write-up ----------------------------------------------------------------
 
 def strategy_card(spec: RuleSpec, status: str, review: dict, assumptions: list[str], strategy_id: int | None, code_path) -> list[str]:
-    lines = [f"## #{strategy_id} {spec.name}: {'backtest-ready' if status == 'backtest_ready' else 'REJECTED'}", "",
+    lines = [f"## #{strategy_id} {spec.name}: {STATUS_LABELS.get(status, status)}", "",
              f"Family: {spec.family.replace('_', ' ')}. Hypothesis: {spec.hypothesis}", "", "### Formal rules", ""]
     lines += [f"- {line}" for line in describe_rules(spec)]
     lines += ["", "```json", json.dumps(spec.canonical(), indent=1), "```", ""]

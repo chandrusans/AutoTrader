@@ -125,6 +125,7 @@ class Target(_Strict):
 class Risk(_Strict):
     stop: Stop
     target: Optional[Target] = None
+    trail_atr: Optional[float] = Field(None, ge=0.2, le=20.0, description="Trailing stop: after each close, move the stop to this many ATRs behind the close if that is closer")
     time_exit: Optional[str] = Field(None, description="HH:MM London time by which any position is closed; null lets positions run overnight")
     max_bars: Optional[int] = Field(None, ge=1, le=5000, description="Close a position after this many bars")
     risk_per_trade: float = Field(0.005, gt=0.0, le=0.05, description="Fraction of equity lost if the stop is hit")
@@ -187,7 +188,10 @@ class RuleSpec(_Strict):
         return [side for cond in self.conditions() for side in (cond.left, cond.right)]
 
     def canonical(self) -> dict:
-        return self.model_dump(mode="json", exclude={"name", "hypothesis"})
+        payload = self.model_dump(mode="json", exclude={"name", "hypothesis"})
+        if payload["risk"].get("trail_atr") is None:
+            payload["risk"].pop("trail_atr", None)          # absent and null are the same rule
+        return payload
 
     def spec_hash(self) -> str:
         blob = json.dumps(self.canonical(), sort_keys=True, separators=(",", ":"))
@@ -206,6 +210,7 @@ class RuleSpec(_Strict):
             "target_type": risk.target.type if risk.target else None,
             "target_value": float(risk.target.value) if risk.target else None,
             "time_exit": clock(risk.time_exit) if risk.time_exit else None,
+            "trail_value": float(risk.trail_atr) if risk.trail_atr is not None else None,
             "max_bars": risk.max_bars, "max_trades_per_day": risk.max_trades_per_day,
             "risk_per_trade": float(risk.risk_per_trade), "max_leverage": float(risk.max_leverage),
             "atr_window": risk.atr_window,
@@ -238,6 +243,8 @@ def describe_rules(spec: RuleSpec) -> list[str]:
         lines.append("Target: " + {"atr": f"{target.value:g} x ATR({spec.risk.atr_window}) from entry",
                                    "percent": f"{target.value:.2%} from entry",
                                    "r": f"{target.value:g} times the stop distance"}[target.type] + ".")
+    if spec.risk.trail_atr is not None:
+        lines.append(f"Trailing stop: after each close the stop moves to {spec.risk.trail_atr:g} x ATR({spec.risk.atr_window}) behind the close, never backwards.")
     if spec.risk.time_exit:
         lines.append(f"Any open position is closed at {spec.risk.time_exit} London time.")
     if spec.risk.max_bars:

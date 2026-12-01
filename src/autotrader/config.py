@@ -89,11 +89,27 @@ class RuleRiskLimits:
 
 
 @dataclass(frozen=True)
+class EvaluationConfig:
+    """What a backtested rule strategy must show before it is called a candidate."""
+
+    min_trades: int = 100
+    min_profit_factor: float = 1.10
+    max_drawdown: float = 0.15
+    folds: int = 5
+    min_positive_folds: float = 0.6          # share of consecutive stretches with positive expectancy
+    cost_stress_multiple: float = 2.0        # must still have positive expectancy at this multiple of costs
+    min_neighbours_holding: float = 0.6      # share of nearby parameter settings that keep at least half the edge
+    family_error_rate: float = 0.05          # chance of one false positive across everything compared at once
+    min_t_stat: float = 2.0
+
+
+@dataclass(frozen=True)
 class Settings:
     costs: CostConfig = CostConfig()
     risk: RiskConfig = RiskConfig()
     validation: ValidationConfig = ValidationConfig()
     rule_limits: RuleRiskLimits = RuleRiskLimits()
+    evaluation: EvaluationConfig = EvaluationConfig()
     benchmark: str = DEFAULT_BENCHMARK
 
     def to_dict(self) -> dict:

@@ -8,7 +8,8 @@ Timeline. Conditions are evaluated at a bar's close. An entry is filled at the
 next bar's open. From then on each bar is checked in this order: exits that
 were due at the open (signal, time, bar limit), then the stop, then the target.
 If a bar's range covers both stop and target, the stop is assumed to have been
-hit first.
+hit first. A trailing stop is moved at a bar's close and takes effect from the
+next bar; it only ever moves in the trade's favour.
 """
 
 import numpy as np
@@ -138,7 +139,7 @@ def simulate(bars, long_entry, short_entry, long_exit, short_exit, params):
 
     trades = []
     position, pending, exit_due = 0, 0, None
-    entry_price = stop = target = risk = size = 0.0
+    entry_price = stop = first_stop = target = risk = size = 0.0
     entry_index = held = 0
     trades_today, current_day = 0, None
 
@@ -161,7 +162,7 @@ def simulate(bars, long_entry, short_entry, long_exit, short_exit, params):
                 distance = price - bottom[signal_bar] if direction > 0 else top[signal_bar] - price
             if tradable and np.isfinite(distance) and distance > 0:
                 position, entry_price, entry_index, held, risk = direction, price, i, 0, distance
-                stop = price - direction * distance
+                stop = first_stop = price - direction * distance
                 if params["target_type"] is None:
                     target = np.nan
                 elif params["target_type"] == "atr":
@@ -208,13 +209,18 @@ def simulate(bars, long_entry, short_entry, long_exit, short_exit, params):
             if exit_price is not None:
                 result = position * (exit_price / entry_price - 1.0) * 1e4
                 risk_bps = risk / entry_price * 1e4
-                trades.append((index[entry_index], index[i], position, entry_price, exit_price, stop,
+                if reason == "stop" and stop != first_stop:
+                    reason = "trail"                                       # stopped out by a stop that had been moved
+                trades.append((index[entry_index], index[i], position, entry_price, exit_price, first_stop,
                                target, reason, held, result, risk_bps, result / risk_bps, size))
                 position, exit_due = 0, None
             else:
                 held += 1
                 if (position > 0 and leave_long[i]) or (position < 0 and leave_short[i]):
                     exit_due = "signal"
+                if params.get("trail_value") is not None and np.isfinite(average_range[i]):
+                    trailed = closes[i] - position * params["trail_value"] * average_range[i]
+                    stop = max(stop, trailed) if position > 0 else min(stop, trailed)
 
         # 3. At the close, a flat book may take a new signal for the next open.
         if position == 0 and in_window[i] and trades_today < params["max_trades_per_day"]:
