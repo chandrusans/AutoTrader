@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import date
 from pathlib import Path
 
 from . import paper
@@ -14,6 +15,11 @@ from .data import load_market_data
 from .desk import ResearchDesk
 from .llm import StructuredLLM, has_credentials
 from .monitor import review
+from .pipeline import ingest, make_source, store_dir, update_all
+from .quality import summarize_reports, validate_market_data
+from .sources import SourceError
+from .store import BarStore, Catalog
+from .study_desk import run_study, save_study_report
 from .report import save_report
 from .proposers import BaselineProposer
 from .registry import Registry, dataset_key
@@ -48,14 +54,88 @@ def _key(dataset: dict) -> str:
     return dataset_key(dataset["provider"], dataset["symbols"], dataset["start"])
 
 
+def _quality_gate(data) -> None:
+    """Data quality is established before any strategy discovery. Failing data stops the run."""
+    verdict, lines = summarize_reports(validate_market_data(data))
+    print(f"Data quality: {verdict.upper()}" + (f" ({len(lines)} notes)" if lines else ""))
+    for line in lines[:8]:
+        print(f"  {line}")
+    if len(lines) > 8:
+        print(f"  ... and {len(lines) - 8} more")
+    if verdict == "fail":
+        raise RuntimeError("the data failed validation, so research will not run on it; drop or repair the failing symbols")
+
+
+def _stores() -> tuple[BarStore, Catalog]:
+    return BarStore(store_dir()), Catalog(db_path())
+
+
 def cmd_data(args, registry: Registry) -> int:
-    dataset = _dataset(args)
-    data = _load(dataset, refresh=True)
-    coverage = data.close.notna().sum()
-    print(f"{dataset['provider']}: {len(data.symbols)} symbols, {len(data)} trading days, {data.dates[0].date()} to {data.dates[-1].date()}")
-    short = coverage[coverage < len(data) * 0.9]
-    if len(short):
-        print("shorter history: " + ", ".join(f"{s} ({n} days)" for s, n in short.items()))
+    if args.action == "fetch":
+        dataset = _dataset(args)
+        data = _load(dataset, refresh=True)
+        coverage = data.close.notna().sum()
+        print(f"{dataset['provider']}: {len(data.symbols)} symbols, {len(data)} trading days, {data.dates[0].date()} to {data.dates[-1].date()}")
+        short = coverage[coverage < len(data) * 0.9]
+        if len(short):
+            print("shorter history: " + ", ".join(f"{s} ({n} days)" for s, n in short.items()))
+        _quality_gate(data)
+        return 0
+
+    store, catalog = _stores()
+    try:
+        if args.action == "ingest":
+            source = make_source(args.source, csv_folder=args.csv_folder, timeframe=args.timeframe)
+            end = date.fromisoformat(args.end) if args.end else None
+            for symbol in args.symbols:
+                result = ingest(source, symbol, date.fromisoformat(args.start), end, store, catalog)
+                if result.files_downloaded:
+                    print(f"  downloaded {result.files_downloaded} files ({result.bytes_downloaded / 1e6:.1f} MB)")
+        elif args.action == "update":
+            results = update_all(store, catalog)
+            print(f"Updated {len(results)} series." if results else "Nothing to update: no refreshable series are held.")
+        elif args.action == "status":
+            entries = catalog.entries()
+            if not entries:
+                print("No series held. Start with 'autotrader data ingest EURUSD --start 2022-01-01'.")
+            for e in entries:
+                size = store.size_bytes(e["symbol"], e["timeframe"]) / 1e6
+                print(f"{e['symbol']:<8} {e['timeframe']:<3} {e['source']:<12} {e['first_ts'][:10]} to {e['last_ts'][:10]}  "
+                      f"{e['rows']:>10,} bars  {size:6.1f} MB  quality {e['verdict'].upper():<4}  updated {e['updated_at'][:10]}")
+        elif args.action == "quality":
+            entry = catalog.get(args.symbol)
+            if entry is None:
+                raise SourceError(f"no data held for {args.symbol.upper()}")
+            print(f"{entry['symbol']} {entry['timeframe']} from {entry['source']}: {entry['rows']:,} bars, {entry['first_ts'][:16]} to {entry['last_ts'][:16]} UTC")
+            changes = {k: v for k, v in entry["cleaning"].items() if k not in ("rows_in", "rows_out") and v}
+            print(f"Cleaning: {entry['cleaning']['rows_in']:,} raw rows to {entry['cleaning']['rows_out']:,} bars; "
+                  + (", ".join(f"{k.replace('_', ' ')} {v:,}" for k, v in changes.items()) or "no changes needed"))
+            for check in entry["quality"].checks:
+                print(f"  {check.status.upper():<4} {check.name}: {check.detail}")
+            print(f"Verdict: {entry['verdict'].upper()}")
+    finally:
+        catalog.close()
+    return 0
+
+
+def _agents(choice: str, effort: str) -> StructuredLLM | None:
+    if choice == "auto":
+        choice = "claude" if has_credentials() else "rules"
+        if choice == "rules":
+            print("No Anthropic credentials found (set ANTHROPIC_API_KEY in .env), so the rule-based stand-ins are staffing the desk.")
+    return StructuredLLM(effort=effort) if choice == "claude" else None
+
+
+def cmd_study(args, registry: Registry) -> int:
+    llm = _agents(args.agents, args.effort)
+    store, catalog = _stores()
+    try:
+        print(f"Question: {args.question}\n")
+        result = run_study(args.question, args.symbol, args.timeframe, store, catalog, Settings(), llm=llm)
+    finally:
+        catalog.close()
+    path = save_study_report(result)
+    print(f"\nStudy report: {path}")
     return 0
 
 
@@ -63,6 +143,7 @@ def cmd_research(args, registry: Registry) -> int:
     dataset = _dataset(args)
     settings = _settings(dataset)
     data = _load(dataset)
+    _quality_gate(data)
     choice = args.proposer
     if choice == "auto":
         choice = "claude" if has_credentials() else "baseline"
@@ -244,9 +325,30 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--universe", default="", help="comma-separated symbols (default: 22 liquid ETFs)")
         p.add_argument("--start", default=DEFAULT_START, help="first date of history")
 
-    p = sub.add_parser("data", help="download and cache market data")
-    add_dataset(p)
+    p = sub.add_parser("data", help="the market data pipeline")
+    actions = p.add_subparsers(dest="action", required=True)
+    a = actions.add_parser("ingest", help="download, clean, validate and store a series")
+    a.add_argument("symbols", nargs="+", help="for example EURUSD GBPUSD")
+    a.add_argument("--source", choices=["dukascopy", "csv", "synthetic_fx"], default="dukascopy")
+    a.add_argument("--start", default="2022-01-01")
+    a.add_argument("--end", default=None, help="default: yesterday")
+    a.add_argument("--csv-folder", default=None, help="for --source csv: folder holding SYMBOL.csv files")
+    a.add_argument("--timeframe", default="1m", help="for --source csv: the bar size of the files")
+    actions.add_parser("update", help="bring every held series up to yesterday (safe to schedule)")
+    actions.add_parser("status", help="list held series and their quality verdicts")
+    a = actions.add_parser("quality", help="show the cleaning log and validation checks for one series")
+    a.add_argument("symbol")
+    a = actions.add_parser("fetch", help="download the daily ETF universe used by 'research'")
+    add_dataset(a)
     p.set_defaults(func=cmd_data)
+
+    p = sub.add_parser("study", help="investigate a market question on a held series")
+    p.add_argument("symbol")
+    p.add_argument("--question", default="How does this market behave: trends, volatility, sessions, momentum, breakouts and regime changes?")
+    p.add_argument("--timeframe", default="15m", choices=["5m", "15m", "30m", "1h"])
+    p.add_argument("--agents", choices=["auto", "claude", "rules"], default="auto", help="who plans and interprets: Claude or the rule-based stand-ins")
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="high")
+    p.set_defaults(func=cmd_study)
 
     p = sub.add_parser("research", help="run the research loop")
     add_dataset(p)
@@ -319,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
     registry = Registry(db_path())
     try:
         return args.func(args, registry)
-    except (paper.DeploymentError, KeyError, ValueError, RuntimeError) as error:
+    except (paper.DeploymentError, KeyError, ValueError, RuntimeError, FileNotFoundError) as error:
         message = error.args[0] if isinstance(error, KeyError) and error.args else error
         print(f"error: {message}", file=sys.stderr)
         return 1

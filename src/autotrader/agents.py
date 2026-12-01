@@ -345,3 +345,196 @@ def lead_review_by_rules(plan: ResearchPlan, results: list[dict], stats: dict, r
     else:
         recommendation = "Nothing is ready for approval. Run another research round using the next experiments below."
     return LeadReview(findings=findings, next_experiments=experiments[:8], recommendation=recommendation)
+
+
+# ---- market studies ---------------------------------------------------------
+
+StudyName = Literal["trend", "volatility", "session", "momentum", "breakout", "regime"]
+
+STUDY_MENU = (
+    "trend (direction and strength of daily moves), volatility (level, clustering, time of day), session "
+    "(behaviour in the Asia, London, overlap and New York parts of the day), momentum (does a move continue "
+    "from bar to bar, hour to hour, session to session, day to day), breakout (London-morning breaks of the "
+    "overnight range, split by the volatility regime going into the day), regime (when volatility regimes "
+    "changed and how long they last)"
+)
+
+
+class StudyPlan(_Strict):
+    interpretation: str
+    studies: list[StudyName]
+    unsupported: list[str]
+    tasks: list[str]
+
+
+class StudyFindings(_Strict):
+    answer: str
+    findings: list[str]
+    hypotheses_to_test: list[str]
+    cautions: list[str]
+
+
+LEAD_STUDY_PLAN = Agent("Lead Orchestrator", (
+    "You are the lead orchestrator of a systematic trading research desk. A person asks a question about a "
+    "market; you decide which of the desk's studies will answer it. The studies available are: "
+    f"{STUDY_MENU}.\n\n"
+    "In 'interpretation', restate the question as what will actually be measured. In 'studies', choose the "
+    "studies needed to answer it, including any that supply context the answer depends on; do not run "
+    "everything by default. In 'unsupported', list in plain words anything the question asks for that these "
+    "studies cannot measure. In 'tasks', give the ordered steps for this investigation, one line each."
+), StudyPlan)
+
+MARKET_STUDY = Agent("Market Analyst", (
+    "You are the market analyst on a systematic trading research desk. You are given a question, the data "
+    "quality report for the series, and the results of the studies the lead chose. Answer the question.\n\n"
+    "'answer' is a direct reply in a few sentences, leading with yes, no or not established, and giving the "
+    "numbers, sample sizes and t-statistics that decide it. Distinguish an effect from a difference in scale: "
+    "volatile periods have larger moves by definition, so compare results in range widths as well as basis "
+    "points. 'findings' are the other things worth knowing, one per line. 'hypotheses_to_test' are specific "
+    "trading rules the evidence makes worth testing; if the evidence supports none, say so in one item rather "
+    "than inventing one. 'cautions' are the reasons to doubt the answer: sample size, the number of comparisons "
+    "made, costs, data limitations. These are descriptions of the past, not backtests; do not present them as "
+    "expected returns." + _SHARED
+), StudyFindings)
+
+_STUDY_WORDS = {
+    "trend": ("trend", "direction", "drift"),
+    "volatility": ("volatil", "risk", "uncertain", "vol "),
+    "session": ("session", "london", "new york", "asia", "tokyo", "time of day", "hour"),
+    "momentum": ("momentum", "continuation", "continue", "follow-through", "persist"),
+    "breakout": ("breakout", "break out", "range expansion", "range break"),
+    "regime": ("regime", "structural", "shift"),
+}
+
+
+def study_plan_by_rules(question: str, symbol: str, timeframe: str) -> StudyPlan:
+    text = question.lower() + " "
+    chosen = [name for name, words in _STUDY_WORDS.items() if any(word in text for word in words)]
+    if "breakout" in chosen:                       # the breakout study conditions on these two
+        chosen += [name for name in ("volatility", "regime") if name not in chosen]
+    if not chosen:
+        chosen = list(_STUDY_WORDS)
+    order = list(_STUDY_WORDS)
+    chosen = sorted(set(chosen), key=order.index)
+    unsupported = []
+    if re.search(r"\bshort(s|ing| selling)?\b|leverag", text):
+        unsupported.append("position sizing, shorting and leverage: studies measure market behaviour, not strategy returns")
+    if any(word in text for word in ("news", "announcement", "nfp", "fomc", "ecb")):
+        unsupported.append("news and scheduled announcements: no event calendar is loaded, so results are not split around them")
+    names = ", ".join(chosen)
+    return StudyPlan(
+        interpretation=f"Measure {names} behaviour in {symbol} on {timeframe} bars.",
+        studies=chosen,
+        unsupported=unsupported,
+        tasks=[
+            "Load the stored series and confirm it passed data validation.",
+            "Identify market conditions: " + ", ".join(n for n in chosen if n != "breakout") + "." if len(chosen) > 1 or "breakout" not in chosen else "Identify market conditions.",
+            "Analyze breakout patterns by volatility regime." if "breakout" in chosen else "Measure the patterns the question asks about.",
+            "Test whether the differences are larger than chance would produce.",
+            "Write the research report.",
+        ],
+    )
+
+
+def _t(stats: dict | None) -> float:
+    return float(stats["t"]) if stats and stats.get("t") is not None else 0.0
+
+
+def _describe_mean(stats: dict, unit: str = " bps") -> str:
+    if not stats or stats.get("mean") is None:
+        return "no data"
+    t = f", t = {stats['t']:.2f}" if stats.get("t") is not None else ""
+    return f"{stats['mean']:+.1f}{unit} (n = {stats['n']}{t})"
+
+
+def study_findings_by_rules(question: str, results: dict, meta: dict) -> StudyFindings:
+    findings, hypotheses, cautions = [], [], []
+    answer = ""
+
+    breakout = results.get("breakout")
+    if breakout and breakout.get("all_days", {}).get("breakouts"):
+        high, low, gap = breakout["high_volatility"], breakout["low_volatility"], breakout["high_minus_low"]
+        raw, scaled = gap["follow_through_bps"], gap["follow_through_in_range_widths"]
+        if high.get("breakouts", 0) >= 5 and low.get("breakouts", 0) >= 5 and raw["difference"] is not None:
+            real_raw, real_scaled = abs(_t(raw)) >= 2, abs(_t(scaled)) >= 2
+            lead = ("Yes." if real_raw and real_scaled else
+                    "Only in scale." if real_raw else
+                    "Yes, relative to the size of the range." if real_scaled else "Not established.")
+            answer = (
+                f"{lead} London-morning breakouts of the overnight range followed through by "
+                f"{_describe_mean(high['follow_through_bps'])} in high-volatility periods and "
+                f"{_describe_mean(low['follow_through_bps'])} in low-volatility periods. The difference is "
+                f"{raw['difference']:+.1f} bps (95% interval {raw['ci_low']:+.1f} to {raw['ci_high']:+.1f}, t = {raw['t']:.2f}), which is "
+                f"{'larger than chance would explain' if real_raw else 'within what chance alone would produce'}. "
+                f"Measured in overnight-range widths, which removes the effect of volatile days simply moving more, the difference is "
+                f"{scaled['difference']:+.2f} (t = {scaled['t']:.2f}): {'a real difference in behaviour' if real_scaled else 'no reliable difference in behaviour'}."
+            )
+            net_high, net_low = high["follow_through_after_costs_bps"], low["follow_through_after_costs_bps"]
+            findings.append(f"After an assumed {breakout['assumed_round_trip_cost_bps']:g} bp round-trip cost, follow-through was "
+                            f"{_describe_mean(net_high)} in high volatility and {_describe_mean(net_low)} in low volatility.")
+            findings.append(f"Breakouts happened on {breakout['all_days']['share_of_days_with_a_breakout']:.0%} of days; "
+                            f"{high['share_that_came_back_inside_the_range']:.0%} came back inside the range in high volatility and "
+                            f"{low['share_that_came_back_inside_the_range']:.0%} in low volatility.")
+            for label, net in (("high", net_high), ("low", net_low)):
+                if _t(net) >= 2:
+                    hypotheses.append(f"Enter in the direction of the first 15-minute close outside the London midnight-to-08:00 range, only when "
+                                      f"prior 20-day volatility is {'above' if label == 'high' else 'below'} its one-year median; exit at 16:00 London.")
+                elif _t(net) <= -2:
+                    hypotheses.append(f"Fade London-morning breakouts in {label}-volatility periods: follow-through after costs was reliably negative.")
+            if not hypotheses:
+                hypotheses.append("The evidence does not support a London breakout rule in either volatility regime after costs; do not build one on it.")
+        else:
+            answer = "Not established: there were too few breakouts in one or both volatility regimes to compare them."
+
+    trend = results.get("trend")
+    if trend:
+        findings.append(f"Trend: the price moved {trend['total_return']:+.1%} over the period at {trend['annual_volatility']:.1%} annual volatility. "
+                        f"Twenty-day trend efficiency averaged {trend['trend_efficiency_20d']:.2f} (0 is noise, 1 a straight line), and day-to-day "
+                        f"returns show {trend['day_to_day']['reading']}.")
+    volatility = results.get("volatility")
+    if volatility:
+        regimes = volatility["by_regime"]
+        split = (f" It averaged {regimes['high']['average_volatility']:.1%} in high-volatility periods and {regimes['low']['average_volatility']:.1%} in low ones."
+                 if "high" in regimes and "low" in regimes else "")
+        cluster = volatility["clustering"]["next_day"]
+        findings.append(f"Volatility: {volatility['average_annualised_volatility']:.1%} annualised on average.{split} It clusters "
+                        f"(correlation with the next day {cluster['correlation']}), and the most active London hours are "
+                        f"{', '.join(f'{h:02d}:00' for h in volatility['most_active_london_hours'])}.")
+    session = results.get("session")
+    if session:
+        parts = {name: session[name] for name in ("asia", "london", "overlap", "new_york")}
+        busiest = max(parts, key=lambda n: parts[n]["average_move_per_bar_bps"] or 0)
+        drifting = [f"{name.replace('_', ' ')} {_describe_mean(p['net_move_bps'])}" for name, p in parts.items() if abs(_t(p["net_move_bps"])) >= 2]
+        findings.append(f"Sessions: price moves fastest in the {busiest.replace('_', ' ')} part of the day "
+                        f"({parts[busiest]['average_move_per_bar_bps']} bps per bar). "
+                        + ("Reliable net drift: " + "; ".join(drifting) + "." if drifting else "No part of the day has a reliable net drift."))
+    momentum = results.get("momentum")
+    if momentum:
+        notable = [f"{name.replace('_', ' ')}: {test['reading']} (correlation {test['correlation']}, t = {test['t']})"
+                   for name, test in momentum.items() if test.get("t") is not None and abs(test["t"]) >= 2]
+        findings.append("Momentum: " + ("; ".join(notable) + "." if notable else "no reliable continuation or reversal at any horizon tested."))
+        for name, test in momentum.items():
+            if name.startswith(("asia_into", "london_morning")) and test.get("t") is not None and abs(test["t"]) >= 3:
+                first, second = name.split("_into_")
+                verb = "in the same direction as" if test["t"] > 0 else "against"
+                hypotheses.append(f"Trade the {second.replace('_', ' ')} {verb} the {first.replace('_', ' ')} move (correlation {test['correlation']}, n = {test['n']}).")
+    regime = results.get("regime")
+    if regime and "regime_now" in regime:
+        findings.append(f"Regimes: volatility is {regime['regime_now']} now, {regime['days_in_current_regime']} days into the current spell. "
+                        f"It changed regime {regime['regime_changes']} times, and {regime['share_of_days_in_high_volatility']:.0%} of days were high-volatility.")
+
+    if not answer:
+        answer = findings[0] if findings else "The studies produced no results."
+
+    cautions.append(f"These are in-sample descriptions of {meta['first_day']} to {meta['last_day']}. The last {meta['holdout_days']} days are held "
+                    "back and were not looked at; confirm anything here on them before trusting it.")
+    if meta.get("tests", 0) > 5:
+        cautions.append(f"{meta['tests']} statistical tests were run. At the usual 5% level about {max(1, round(meta['tests'] * 0.05))} "
+                        "would look significant by chance alone.")
+    if breakout and "assumed_round_trip_cost_bps" in (breakout or {}):
+        cautions.append("Prices are one side of the quote, so the spread is not in them; costs are an assumption, and they are larger around the open and in fast markets.")
+    for line in meta.get("quality_problems", []):
+        cautions.append(f"Data quality: {line}")
+    if not hypotheses:
+        hypotheses.append("Nothing in these studies is strong enough to justify a trading rule yet.")
+    return StudyFindings(answer=answer, findings=findings, hypotheses_to_test=hypotheses, cautions=cautions)

@@ -51,6 +51,46 @@ strategies on daily bars over the loaded universe, with both gaps listed.
 **This is research software, not financial advice.** It places no real orders: there is no live-broker code in
 the repository, only a simulated paper ledger. A backtest that passes every gate can still lose money.
 
+## The market data pipeline
+
+Bad data creates misleading strategies, so data quality is established before any research runs.
+
+| Stage | What happens |
+| --- | --- |
+| Sources | Dukascopy one-minute FX candles, your own CSV files, Yahoo Finance daily bars, and generated data for offline use |
+| Ingestion | Parallel download with a raw-file cache, so a day is fetched once and an interrupted run resumes; `data update` is safe to schedule |
+| Storage | Cleaned bars in Parquet (one file per symbol, timeframe and year) with a catalog in SQLite |
+| Cleaning | Timestamps to a UTC grid, duplicates, impossible prices, inconsistent highs and lows, closed-market bars, bad ticks, short gaps |
+| Validation | Price integrity, timestamps, coverage, gaps, outliers and activity, each pass, warn or fail with its evidence |
+| Research dataset | Bars at the working timeframe with session labels, volatility and trend regimes, and thin days marked |
+
+Every cleaning step counts what it changed, and the counts are stored with the series. The only prices the
+pipeline ever invents are flat candles across gaps of five bars or fewer, and those are flagged. A reverting
+spike is removed as a bad tick only when it printed on thin volume; a spike on heavy volume is a news release
+and is kept.
+
+A series whose validation fails cannot be researched: `autotrader study` and `autotrader research` both stop
+with the reason.
+
+### Investigating a market
+
+`autotrader study` answers a question about a held series. The lead orchestrator picks from six studies (trend,
+volatility, session behaviour, momentum, breakouts, regime changes), the studies run on the training days only,
+and the market analyst answers the question from the results:
+
+```bash
+.venv/bin/autotrader data ingest EURUSD --start 2019-01-01
+```
+
+```bash
+.venv/bin/autotrader study EURUSD --question "Do London-session breakouts behave differently in high-volatility and low-volatility periods?"
+```
+
+The report gives the answer first, then the data quality evidence, findings, tables with sample sizes and
+t-statistics, hypotheses worth testing, and reasons for caution. Studies describe past behaviour; they are not
+backtests. The last 25% of days are split off before any study runs, so a strategy built on a finding can still
+be tested on data nobody has looked at.
+
 ## Quick start
 
 ```bash
@@ -71,6 +111,8 @@ To try everything offline with generated data, add `--provider synthetic` to the
 
 | Step | Command |
 | --- | --- |
+| Get FX data | `autotrader data ingest EURUSD --start 2019-01-01`, then `data status`, `data quality EURUSD`, `data update` |
+| Ask about a market | `autotrader study EURUSD --question "..."` |
 | Research | `autotrader research --objective "..." --iterations 3 --per-iteration 6` |
 | Read the run's report | `autotrader report` (or `autotrader report 2` for run 2) |
 | See what passed | `autotrader leaderboard` (add `--all` for rejections) |
@@ -133,7 +175,13 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
 - The backtest treats positions as rebalanced to target weight daily and ignores weight drift, so turnover is
   slightly understated. The paper ledger holds real share counts and skips trades under 0.5% of equity.
 - After a drawdown halt, the backtest goes flat from the next day without modelling the overnight gap.
-- Prices come from Yahoo Finance (adjusted for splits and dividends). It is free and unofficial; check anything
+- Intraday data feeds the studies only. The strategy engine, backtests and paper trading still work on daily
+  bars and long-only rules, so an intraday hypothesis from a study cannot be backtested here yet.
+- Dukascopy candles are one side of the quote (bid by default), so the spread is not in the prices and study
+  costs are an assumption. The feed throttles; a long history takes a few minutes and resumes if interrupted.
+- Storage is Parquet plus SQLite. PostgreSQL is not used: there is no database server to run for one user.
+- Sessions and regimes are defined for FX. No event calendar is loaded, so studies do not split around news.
+- Daily ETF prices come from Yahoo Finance (adjusted for splits and dividends). It is free and unofficial; check anything
   important against a second source.
 - ETFs keep survivorship bias small. A universe of individual stocks would need delisted names to be honest.
 - Each holdout look uses up some of the holdout's independence. `autotrader research` prints the running count.
@@ -148,7 +196,12 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
 
 | Module | Role |
 | --- | --- |
-| `data.py` | Market data: providers, parquet cache |
+| `sources.py`, `pipeline.py` | Data sources and the ingest pipeline |
+| `clean.py`, `quality.py`, `calendars.py` | Cleaning, validation checks, market calendars |
+| `store.py` | Parquet storage and the catalog |
+| `dataset.py` | Research dataset: features, sessions, regimes |
+| `studies.py`, `study_desk.py` | Market studies and the investigation report |
+| `data.py` | Daily universe for the strategy desk: providers, parquet cache |
 | `spec.py`, `indicators.py`, `signals.py` | Strategy engine: the spec, indicators, target weights |
 | `backtest.py`, `metrics.py` | Backtest engine and quant evaluation |
 | `risk.py` | Risk engine: limits, circuit breaker, pre-trade checks |
@@ -173,6 +226,7 @@ Local state (data cache, database, reports, kill switch) lives in `var/`, which 
 ```
 
 The suite runs offline on generated data. It checks, among other things, that no indicator or signal looks
-ahead, that fills happen at the next open, that nothing is validated on random walks, that in-sample results
+ahead, that cleaning catches every planted data fault and leaves good data alone, that studies find nothing in
+noise and do find a planted effect, that fills happen at the next open, that nothing is validated on random walks, that in-sample results
 do not change when holdout prices change, that no agent is ever sent a holdout number, that generated Python
 matches the engine, and that the approval gate cannot be skipped.
