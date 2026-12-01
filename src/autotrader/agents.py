@@ -538,3 +538,98 @@ def study_findings_by_rules(question: str, results: dict, meta: dict) -> StudyFi
     if not hypotheses:
         hypotheses.append("Nothing in these studies is strong enough to justify a trading rule yet.")
     return StudyFindings(answer=answer, findings=findings, hypotheses_to_test=hypotheses, cautions=cautions)
+
+
+# ---- from hypothesis to formal rules ----------------------------------------
+
+from .rulespec import RULE_INDICATOR_HELP, RuleSpec  # noqa: E402  (kept beside the agents that use it)
+
+
+class Formalization(_Strict):
+    assumptions: list[str]
+    strategies: list[RuleSpec]
+
+
+class LogicReview(_Strict):
+    faithful: bool
+    issues: list[str]
+    notes: str
+
+
+def formalizer_prompt() -> str:
+    indicators = "\n".join(f"- {name}: {text}" for name, text in RULE_INDICATOR_HELP.items())
+    return f"""You are the strategy researcher on a systematic trading research desk. You are given a trading \
+hypothesis in plain language and must turn it into formal strategy rules: precise, reproducible, and testable. \
+A vague idea is not a strategy; your output is what gets coded and backtested, exactly as written.
+
+# The rule format
+
+{RuleSpec.__doc__.strip()}
+
+Operands are {{"name", "window", "value"}}; set window and value to 0 when unused:
+{indicators}
+
+Operators: ">", "<", "crosses_above", "crosses_below". All times are London time (HH:MM). Conditions are \
+evaluated at a bar's close and entries are filled at the next bar's open. Every strategy must have a stop. \
+Use null for target, time_exit, max_bars and reference_range when not wanted, and an empty list for a side \
+that is not traded.
+
+# The four families
+
+- trend_following: EMA 50/200 for direction with ADX as the strength filter.
+- breakout: a close beyond the high or low of a session range (set reference_range, use range_high / range_low).
+- mean_reversion: Bollinger Bands with RSI, exiting toward the middle band.
+- momentum: price strength measured in ATRs (move_atr), with ATR-based stop and target.
+Use the family's standard construction unless the hypothesis says otherwise.
+
+# How to formalise
+
+Write the fewest strategies that test the hypothesis. When the hypothesis says behaviour differs between two \
+conditions, write one strategy per condition, identical in every other respect, so that the comparison is the \
+test. Do not tune parameters or add filters the hypothesis does not call for: you are stating the idea \
+exactly, not improving it. Every choice the hypothesis left open (which hours, which stop, which side, what \
+'high volatility' means) goes in 'assumptions' as one plain sentence each, so the person can see what was \
+decided on their behalf. Use the symbol and timeframe you are given. Give each strategy a short distinct name \
+and repeat the hypothesis in its hypothesis field."""
+
+
+FORMALIZER = Agent("Strategy Researcher", formalizer_prompt(), Formalization)
+
+CODE_REVIEWER = Agent("Code Reviewer", (
+    "You are the code reviewer on a systematic trading research desk. You are given a trading hypothesis, the "
+    "assumptions made in formalising it, the formal rules written from it, and the results of the automated "
+    "checks already run on the code. The automated checks cover mechanics (no look-ahead, stops, windows, "
+    "determinism). Your job is the part they cannot do: decide whether these rules actually test this "
+    "hypothesis.\n\n"
+    "Set 'faithful' to false if the rules test something materially different from what the hypothesis says, "
+    "leave out a condition it depends on, or contain a logical error (an exit that can never fire, a window "
+    "that closes before its range is known, long and short rules that are not mirror images when they should "
+    "be). List each such problem in 'issues' as one specific sentence. An undisclosed assumption is an issue; "
+    "a disclosed one is not. Do not comment on whether the strategy is likely to be profitable: that is what "
+    "the backtest is for. 'notes' is one or two sentences summarising your view." + _SHARED
+), LogicReview)
+
+
+def logic_review_by_rules(hypothesis: str, spec: RuleSpec, assumptions: list[str]) -> LogicReview:
+    """Blunt consistency checks between a sentence and its rules."""
+    text = hypothesis.lower()
+    issues = []
+    start, end = spec.entry_window.start, spec.entry_window.end
+    if "volatil" in text and spec.vol_regime == "any":
+        issues.append("The hypothesis depends on volatility, but the rules trade in every volatility regime.")
+    if "london" in text and not ("07:00" <= start and end <= "17:00"):
+        issues.append(f"The hypothesis is about the London session, but signals count from {start} to {end} London time.")
+    if any(word in text for word in ("breakout", "break out", "breaks above", "breaks below")) and spec.family != "breakout":
+        issues.append(f"The hypothesis describes a breakout, but the rules are a {spec.family.replace('_', ' ')} strategy.")
+    one_sided_long = "above" in text and "below" not in text and "short" not in text
+    if one_sided_long and spec.direction != "long":
+        issues.append("The hypothesis only speaks of moves above a level, but the rules also trade short.")
+    if spec.direction == "both" and len(spec.long_entry) != len(spec.short_entry):
+        issues.append("The long and short entry rules have different numbers of conditions, so they are not mirror images.")
+    if spec.risk.time_exit and spec.risk.time_exit <= end:
+        issues.append(f"Signals are accepted until {end}, but positions are closed at {spec.risk.time_exit}: late entries are closed at once.")
+    if spec.risk.target and spec.risk.target.type == "r" and spec.risk.target.value < 1:
+        issues.append("The target is closer than the stop, so the strategy needs to win most trades just to break even.")
+    notes = ("The rules are consistent with the hypothesis as far as these rule-based checks can tell; they cannot judge meaning."
+             if not issues else "The rules do not match the hypothesis in the ways listed.")
+    return LogicReview(faithful=not issues, issues=issues, notes=notes)

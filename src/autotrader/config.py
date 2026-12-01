@@ -79,10 +79,21 @@ class ValidationConfig:
 
 
 @dataclass(frozen=True)
+class RuleRiskLimits:
+    """Hard limits every single-instrument rule strategy must respect before it is backtest-ready."""
+
+    max_risk_per_trade: float = 0.01      # fraction of equity lost at the stop
+    max_leverage: float = 1.0             # position notional as a multiple of equity
+    max_trades_per_day: int = 5
+    min_trades_to_judge: int = 30         # fewer than this in the review run is too few to test
+
+
+@dataclass(frozen=True)
 class Settings:
     costs: CostConfig = CostConfig()
     risk: RiskConfig = RiskConfig()
     validation: ValidationConfig = ValidationConfig()
+    rule_limits: RuleRiskLimits = RuleRiskLimits()
     benchmark: str = DEFAULT_BENCHMARK
 
     def to_dict(self) -> dict:

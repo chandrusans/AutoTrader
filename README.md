@@ -91,6 +91,41 @@ t-statistics, hypotheses worth testing, and reasons for caution. Studies describ
 backtests. The last 25% of days are split off before any study runs, so a strategy built on a finding can still
 be tested on data nobody has looked at.
 
+## From hypothesis to strategy
+
+A trading idea in a sentence is not testable. `autotrader develop` turns it into precise, reproducible rules
+and proves the code does what the rules say, in six stages:
+
+| Stage | What happens |
+| --- | --- |
+| 01 Trading hypothesis | The idea as given, and the validated data it will be developed on |
+| 02 Formal strategy rules | The strategy researcher writes a rule spec; every choice the sentence left open is listed as an assumption |
+| 03 Entry, exit and risk conditions | The rules are held to hard limits: a stop on every trade, risk per trade, leverage, a way out other than the stop |
+| 04 Python implementation | The coding agent compiles the rules to a standalone module |
+| 05 Code review and tests | The code is read, then run on the training data and its trades checked against every promise the rules make; a reviewer judges whether the rules test the hypothesis |
+| 06 Backtest-ready strategy | Stored with its code, assumptions and review, or rejected with the reason |
+
+```bash
+.venv/bin/autotrader develop EURUSD --hypothesis "EURUSD breakouts above the London-session high may behave differently depending on volatility."
+```
+
+That example becomes two strategies, identical except that one trades only on high-volatility days and the
+other only on low ones, so the comparison between them is the test.
+
+Four strategy families are built in, each in its standard construction: trend following (EMA 50/200 with ADX),
+breakout (the high and low of a session range), mean reversion (Bollinger Bands with RSI) and momentum (price
+strength measured in ATRs). A rule spec is a single instrument, long and/or short, on 5-minute to 1-hour bars,
+with an entry window in London time, an optional volatility-regime filter, a stop, and optional target, time
+exit and bar limit.
+
+The tests in stage 05 include: trades already closed do not change when later data is removed (no look-ahead,
+checked at five cut-off points), the generated module takes exactly the same trades as the engine, every entry
+falls inside its window, every trade has a stop on the losing side, and nothing outlives its time exit. The
+generated module embeds a verbatim copy of the indicator and trade-logic code the system itself runs.
+
+Stage 05 reports how many trades the strategy took, never whether they made money. Profit is the backtest's
+question, and only backtest-ready strategies get to ask it.
+
 ## Quick start
 
 ```bash
@@ -113,6 +148,7 @@ To try everything offline with generated data, add `--provider synthetic` to the
 | --- | --- |
 | Get FX data | `autotrader data ingest EURUSD --start 2019-01-01`, then `data status`, `data quality EURUSD`, `data update` |
 | Ask about a market | `autotrader study EURUSD --question "..."` |
+| Turn an idea into a strategy | `autotrader develop EURUSD --hypothesis "..."`, then `strategies`, `strategies 1`, `strategies 1 --code` |
 | Research | `autotrader research --objective "..." --iterations 3 --per-iteration 6` |
 | Read the run's report | `autotrader report` (or `autotrader report 2` for run 2) |
 | See what passed | `autotrader leaderboard` (add `--all` for rejections) |
@@ -175,8 +211,12 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
 - The backtest treats positions as rebalanced to target weight daily and ignores weight drift, so turnover is
   slightly understated. The paper ledger holds real share counts and skips trades under 0.5% of equity.
 - After a drawdown halt, the backtest goes flat from the next day without modelling the overnight gap.
-- Intraday data feeds the studies only. The strategy engine, backtests and paper trading still work on daily
-  bars and long-only rules, so an intraday hypothesis from a study cannot be backtested here yet.
+- Rule strategies from `develop` are backtest-ready but not yet backtested: there is no intraday backtest with
+  costs, metrics and validation gates yet, and paper trading still runs the daily, long-only portfolio specs.
+- In a rule strategy, a bar whose range covers both stop and target is counted as a stop, positions are sized
+  with no leverage by default, and prices are one side of the quote, so spread is not yet in the fills.
+- The rule-based stand-in for the strategy researcher matches keywords. It writes down what it assumed, but it
+  cannot read nuance; the Claude researcher is the intended author.
 - Dukascopy candles are one side of the quote (bid by default), so the spread is not in the prices and study
   costs are an assumption. The feed throttles; a long history takes a few minutes and resumes if interrupted.
 - Storage is Parquet plus SQLite. PostgreSQL is not used: there is no database server to run for one user.
@@ -200,6 +240,9 @@ Thresholds live in `ValidationConfig` in [src/autotrader/config.py](src/autotrad
 | `clean.py`, `quality.py`, `calendars.py` | Cleaning, validation checks, market calendars |
 | `store.py` | Parquet storage and the catalog |
 | `dataset.py` | Research dataset: features, sessions, regimes |
+| `rulespec.py`, `families.py` | Formal rules for one instrument, and the four strategy families |
+| `rule_runtime.py`, `rule_engine.py` | Indicators and trade logic; running a rule spec and compiling it to Python |
+| `review.py`, `develop.py` | Code review and tests; the six-stage hypothesis-to-strategy pipeline |
 | `studies.py`, `study_desk.py` | Market studies and the investigation report |
 | `data.py` | Daily universe for the strategy desk: providers, parquet cache |
 | `spec.py`, `indicators.py`, `signals.py` | Strategy engine: the spec, indicators, target weights |
@@ -227,6 +270,7 @@ Local state (data cache, database, reports, kill switch) lives in `var/`, which 
 
 The suite runs offline on generated data. It checks, among other things, that no indicator or signal looks
 ahead, that cleaning catches every planted data fault and leaves good data alone, that studies find nothing in
-noise and do find a planted effect, that fills happen at the next open, that nothing is validated on random walks, that in-sample results
+noise and do find a planted effect, that stops, targets and time exits fill at the right prices, that the review
+catches a strategy which peeks at future bars, that fills happen at the next open, that nothing is validated on random walks, that in-sample results
 do not change when holdout prices change, that no agent is ever sent a holdout number, that generated Python
 matches the engine, and that the approval gate cannot be skipped.

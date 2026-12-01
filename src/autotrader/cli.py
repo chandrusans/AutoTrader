@@ -13,6 +13,7 @@ from .codegen import render_python
 from .config import DEFAULT_BENCHMARK, DEFAULT_START, DEFAULT_UNIVERSE, Settings, cache_dir, db_path, kill_switch_path, load_dotenv
 from .data import load_market_data
 from .desk import ResearchDesk
+from .develop import StrategyBook, develop, render_develop_report, save_develop_report, strategy_card
 from .llm import StructuredLLM, has_credentials
 from .monitor import review
 from .pipeline import ingest, make_source, store_dir, update_all
@@ -124,6 +125,49 @@ def _agents(choice: str, effort: str) -> StructuredLLM | None:
         if choice == "rules":
             print("No Anthropic credentials found (set ANTHROPIC_API_KEY in .env), so the rule-based stand-ins are staffing the desk.")
     return StructuredLLM(effort=effort) if choice == "claude" else None
+
+
+def cmd_develop(args, registry: Registry) -> int:
+    llm = _agents(args.agents, args.effort)
+    store, catalog = _stores()
+    book = StrategyBook(db_path())
+    try:
+        result = develop(args.hypothesis, args.symbol, args.timeframe, store, catalog, book, Settings(), llm=llm, family=args.family)
+    finally:
+        catalog.close()
+        book.close()
+    path = save_develop_report(result)
+    ready = result.ready()
+    print(f"\n{len(ready)} of {len(result.strategies)} strategies are backtest-ready"
+          + (": " + ", ".join(f"#{s.strategy_id} {s.spec.name}" for s in ready) if ready else "."))
+    print(f"Report: {path}")
+    return 0
+
+
+def cmd_strategies(args, registry: Registry) -> int:
+    book = StrategyBook(db_path())
+    try:
+        if args.id is None:
+            items = book.all()
+            if not items:
+                print("No strategies yet. Write one with: autotrader develop EURUSD --hypothesis \"...\"")
+            for item in items:
+                state = "backtest-ready" if item["status"] == "backtest_ready" else "rejected"
+                print(f"#{item['id']:<3} {state:<14} {item['symbol']:<7} {item['timeframe']:<3} {item['family'].replace('_', ' '):<15} "
+                      f"{item['review']['trades']:>5} review trades  {item['name']}")
+            return 0
+        item = book.get(args.id)
+    finally:
+        book.close()
+    if args.code:
+        if not item["code_path"] or not Path(item["code_path"]).is_file():
+            raise RuntimeError(f"strategy {args.id} has no code file: it was rejected before becoming backtest-ready")
+        print(Path(item["code_path"]).read_text(), end="")
+    else:
+        print("\n".join(strategy_card(item["spec"], item["status"], item["review"], item["assumptions"], item["id"], item["code_path"])))
+        if item["assumptions"]:
+            print("### Assumptions\n\n" + "\n".join(f"- {a}" for a in item["assumptions"]))
+    return 0
 
 
 def cmd_study(args, registry: Registry) -> int:
@@ -341,6 +385,20 @@ def build_parser() -> argparse.ArgumentParser:
     a = actions.add_parser("fetch", help="download the daily ETF universe used by 'research'")
     add_dataset(a)
     p.set_defaults(func=cmd_data)
+
+    p = sub.add_parser("develop", help="turn a trading hypothesis into a backtest-ready strategy")
+    p.add_argument("symbol")
+    p.add_argument("--hypothesis", required=True, help="the idea, in a sentence")
+    p.add_argument("--timeframe", default="15m", choices=["5m", "15m", "30m", "1h"])
+    p.add_argument("--family", default=None, choices=["trend_following", "breakout", "mean_reversion", "momentum"], help="force a strategy family")
+    p.add_argument("--agents", choices=["auto", "claude", "rules"], default="auto", help="who formalises and reviews: Claude or the rule-based stand-ins")
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="high")
+    p.set_defaults(func=cmd_develop)
+
+    p = sub.add_parser("strategies", help="list formal strategies, or show one by id")
+    p.add_argument("id", type=int, nargs="?", default=None)
+    p.add_argument("--code", action="store_true", help="print the strategy's Python module")
+    p.set_defaults(func=cmd_strategies)
 
     p = sub.add_parser("study", help="investigate a market question on a held series")
     p.add_argument("symbol")
